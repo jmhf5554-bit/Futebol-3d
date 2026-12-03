@@ -37,10 +37,10 @@ export function buildBallAssembly(
 ): BallAssembly {
   const group = new THREE.Group();
 
-  let soccerTex = createSoccerBallTexture(maxAnisotropy);
-  let basketTex = createBasketballTexture(maxAnisotropy);
+  let soccerTex: THREE.CanvasTexture | null = initialType === 'soccer' ? createSoccerBallTexture(maxAnisotropy) : null;
+  let basketTex: THREE.CanvasTexture | null = initialType === 'basketball' ? createBasketballTexture(maxAnisotropy) : null;
 
-  const sphereGeo = new THREE.SphereGeometry(BALL_RADIUS, 32, 24);
+  const sphereGeo = new THREE.SphereGeometry(BALL_RADIUS, 24, 18);
   const ballMat = new THREE.MeshStandardMaterial({
     map: initialType === 'soccer' ? soccerTex : basketTex,
     roughness: initialType === 'soccer' ? 0.42 : 0.65,
@@ -49,10 +49,8 @@ export function buildBallAssembly(
 
   const sphereMesh = new THREE.Mesh(sphereGeo, ballMat);
   sphereMesh.castShadow = true;
-  sphereMesh.receiveShadow = true;
   group.add(sphereMesh);
 
-  // Separate grounded contact shadow beneath the ball
   const shadowGeo = new THREE.PlaneGeometry(0.65, 0.65);
   const shadowMat = new THREE.MeshBasicMaterial({
     map: contactShadowTex,
@@ -72,6 +70,11 @@ export function buildBallAssembly(
   contactShadow.position.set(position.x, 0.005, position.z);
 
   const setBallType = (type: BallType) => {
+    if (type === 'soccer' && !soccerTex) {
+      soccerTex = createSoccerBallTexture(maxAnisotropy);
+    } else if (type === 'basketball' && !basketTex) {
+      basketTex = createBasketballTexture(maxAnisotropy);
+    }
     ballMat.map = type === 'soccer' ? soccerTex : basketTex;
     ballMat.roughness = type === 'soccer' ? 0.42 : 0.65;
     ballMat.needsUpdate = true;
@@ -89,8 +92,8 @@ export function buildBallAssembly(
       ballMat.dispose();
       shadowGeo.dispose();
       shadowMat.dispose();
-      soccerTex.dispose();
-      basketTex.dispose();
+      soccerTex?.dispose();
+      basketTex?.dispose();
     },
   };
 }
@@ -103,10 +106,8 @@ export function updateBallPhysics(
   const gravity = -18.5;
   ball.velocity.y += gravity * dt;
 
-  // Integrate position
   ball.position.addScaledVector(ball.velocity, dt);
 
-  // Ground bounce & friction
   if (ball.position.y <= BALL_RADIUS) {
     ball.position.y = BALL_RADIUS;
     if (ball.velocity.y < -1.1) {
@@ -115,55 +116,45 @@ export function updateBallPhysics(
     } else {
       ball.velocity.y = 0;
     }
-    // Court surface rolling resistance
     const groundDamping = Math.exp(-1.9 * dt);
     ball.velocity.x *= groundDamping;
     ball.velocity.z *= groundDamping;
   } else {
-    // Air drag
     const airDamping = Math.exp(-0.28 * dt);
     ball.velocity.x *= airDamping;
     ball.velocity.z *= airDamping;
   }
 
-  // Clamp very small speeds to 0
   if (Math.hypot(ball.velocity.x, ball.velocity.z) < 0.025 && ball.position.y <= BALL_RADIUS + 0.01) {
     ball.velocity.x = 0;
     ball.velocity.z = 0;
   }
 
-  // Goal detection & Court perimeter collisions
+  // Keep ball strictly within reachable court bounds (unless entering goal mouth)
   const goalLineZ = COURT_LENGTH * 0.44;
   const halfGoalW = GOAL_WIDTH / 2 - BALL_RADIUS * 0.4;
-  const maxSideX = COURT_WIDTH / 2 + 0.25;
-  const maxEndZ = COURT_LENGTH / 2 + 0.25;
+  const maxSideX = COURT_WIDTH / 2 - 0.12;
+  const maxEndZ = goalLineZ - 0.08;
 
-  // Check if ball entered either goal mouth
   const inGoalMouthX = Math.abs(ball.position.x) < halfGoalW && ball.position.y < GOAL_HEIGHT - BALL_RADIUS;
-  if (inGoalMouthX && ball.position.z < -goalLineZ - BALL_RADIUS * 0.6 && ball.position.z > -goalLineZ - GOAL_DEPTH) {
-    // Inside North goal!
+
+  if (inGoalMouthX && ball.position.z < -goalLineZ) {
     if (ball.position.z < -goalLineZ - GOAL_DEPTH + BALL_RADIUS) {
       ball.position.z = -goalLineZ - GOAL_DEPTH + BALL_RADIUS;
       ball.velocity.z = Math.abs(ball.velocity.z) * 0.25;
     }
-    if (Math.abs(ball.velocity.z) > 0.35 || ball.position.z < -goalLineZ - 0.3) {
+    if (Math.abs(ball.velocity.z) > 0.3 || ball.position.z < -goalLineZ - 0.25) {
       callbacks.onGoal?.('north');
     }
-  } else if (
-    inGoalMouthX &&
-    ball.position.z > goalLineZ + BALL_RADIUS * 0.6 &&
-    ball.position.z < goalLineZ + GOAL_DEPTH
-  ) {
-    // Inside South goal!
+  } else if (inGoalMouthX && ball.position.z > goalLineZ) {
     if (ball.position.z > goalLineZ + GOAL_DEPTH - BALL_RADIUS) {
       ball.position.z = goalLineZ + GOAL_DEPTH - BALL_RADIUS;
       ball.velocity.z = -Math.abs(ball.velocity.z) * 0.25;
     }
-    if (Math.abs(ball.velocity.z) > 0.35 || ball.position.z > goalLineZ + 0.3) {
+    if (Math.abs(ball.velocity.z) > 0.3 || ball.position.z > goalLineZ + 0.25) {
       callbacks.onGoal?.('south');
     }
   } else {
-    // Outer fence/curb bounce
     if (ball.position.x > maxSideX) {
       ball.position.x = maxSideX;
       ball.velocity.x = -Math.abs(ball.velocity.x) * 0.72;
@@ -181,7 +172,6 @@ export function updateBallPhysics(
     }
   }
 
-  // Apply realistic rolling rotation from horizontal velocity
   const speedXZ = Math.hypot(ball.velocity.x, ball.velocity.z);
   if (speedXZ > 0.005) {
     _rollAxis.set(ball.velocity.z, 0, -ball.velocity.x).normalize();
@@ -190,7 +180,6 @@ export function updateBallPhysics(
     ball.sphereMesh.quaternion.premultiply(_rotQuat);
   }
 
-  // Sync mesh & shadow transforms
   ball.sphereMesh.position.copy(ball.position);
   ball.contactShadow.position.set(ball.position.x, 0.005, ball.position.z);
   const heightRatio = THREE.MathUtils.clamp((ball.position.y - BALL_RADIUS) / 2.2, 0, 1);

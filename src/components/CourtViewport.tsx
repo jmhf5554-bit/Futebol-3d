@@ -51,7 +51,6 @@ export const CourtViewport = forwardRef<CourtViewportHandle, CourtViewportProps>
     const mountRef = useRef<HTMLDivElement | null>(null);
     const [contextLost, setContextLost] = useState(false);
 
-    // Keep latest props in refs so WebGL lifecycle never tears down
     const configRef = useRef<SceneConfig>(config);
     configRef.current = config;
 
@@ -78,11 +77,14 @@ export const CourtViewport = forwardRef<CourtViewportHandle, CourtViewportProps>
       },
     }));
 
-    // Sync runtime style updates without recreating WebGL context
+    // Separate lightweight effects so changing sound doesn't rebuild court textures
     useEffect(() => {
       soundFX.enabled = config.soundEnabled;
+    }, [config.soundEnabled]);
+
+    useEffect(() => {
       actionsRef.current?.applyCourtStyle(config.courtStyle);
-    }, [config.courtStyle, config.soundEnabled]);
+    }, [config.courtStyle]);
 
     useEffect(() => {
       actionsRef.current?.applyCharFinish(config.characterFinish);
@@ -109,7 +111,8 @@ export const CourtViewport = forwardRef<CourtViewportHandle, CourtViewportProps>
       renderer.outputColorSpace = THREE.SRGBColorSpace;
       renderer.toneMapping = THREE.ACESFilmicToneMapping;
       renderer.toneMappingExposure = 1.08;
-      renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+      // Cap DPR at 1.5 on hardware GPU (prevents 4x pixel fill-rate stall on Retina displays)
+      renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 1.5));
       renderer.shadowMap.enabled = !isSoftwareGl;
       renderer.shadowMap.type = THREE.PCFSoftShadowMap;
       renderer.setSize(container.clientWidth || window.innerWidth, container.clientHeight || window.innerHeight);
@@ -134,7 +137,7 @@ export const CourtViewport = forwardRef<CourtViewportHandle, CourtViewportProps>
       scene.background = skyColor;
       scene.fog = new THREE.Fog(0xd9e6f2, 30, 88);
 
-      // Mandatory RoomEnvironment studio reflections
+      // Studio environment reflections
       const pmremGenerator = new THREE.PMREMGenerator(renderer);
       const envRT = pmremGenerator.fromScene(new RoomEnvironment(), 0.04);
       scene.environment = envRT.texture;
@@ -144,7 +147,7 @@ export const CourtViewport = forwardRef<CourtViewportHandle, CourtViewportProps>
         46,
         (container.clientWidth || window.innerWidth) / (container.clientHeight || window.innerHeight),
         0.1,
-        180,
+        160,
       );
       camera.position.set(6.2, 4.4, 8.2);
 
@@ -157,18 +160,18 @@ export const CourtViewport = forwardRef<CourtViewportHandle, CourtViewportProps>
       controls.maxPolarAngle = Math.PI / 2 - 0.05;
       controls.target.set(0, 0.9, 0.5);
 
-      // 3-Point + Hemisphere Lighting Rig
-      const hemiLight = new THREE.HemisphereLight(0xdbeafe, 0x64748b, 0.82);
+      // Balanced 3-Point + Hemisphere Lighting Rig with fast 1024 shadow map
+      const hemiLight = new THREE.HemisphereLight(0xdbeafe, 0x64748b, 0.85);
       scene.add(hemiLight);
 
       const sunLight = new THREE.DirectionalLight(0xfff4e0, 1.85);
       sunLight.position.set(11, 18, 9);
-      sunLight.castShadow = true;
-      sunLight.shadow.mapSize.width = 2048;
-      sunLight.shadow.mapSize.height = 2048;
-      sunLight.shadow.camera.near = 1;
-      sunLight.shadow.camera.far = 48;
-      const d = 15;
+      sunLight.castShadow = !isSoftwareGl;
+      sunLight.shadow.mapSize.width = 1024;
+      sunLight.shadow.mapSize.height = 1024;
+      sunLight.shadow.camera.near = 2;
+      sunLight.shadow.camera.far = 42;
+      const d = 13;
       sunLight.shadow.camera.left = -d;
       sunLight.shadow.camera.right = d;
       sunLight.shadow.camera.top = d;
@@ -196,7 +199,7 @@ export const CourtViewport = forwardRef<CourtViewportHandle, CourtViewportProps>
       scene.add(ball.group);
 
       // Click-to-walk target ring marker on court
-      const markerGeo = new THREE.RingGeometry(0.24, 0.34, 32);
+      const markerGeo = new THREE.RingGeometry(0.24, 0.34, 24);
       const markerMat = new THREE.MeshBasicMaterial({
         color: 0xfacc15,
         side: THREE.DoubleSide,
@@ -209,19 +212,14 @@ export const CourtViewport = forwardRef<CourtViewportHandle, CourtViewportProps>
       targetMarker.position.y = 0.012;
       scene.add(targetMarker);
 
-      // Pre-warm shaders when hardware WebGL
-      if (!isSoftwareGl) {
-        renderer.compile(scene, camera);
-      }
-
       // Locomotion & Game State
       const charPos = character.root.position;
-      let charYaw = 0; // 0 faces +Z
+      let charYaw = 0;
       let charSpeed = 0;
       let clickTarget: THREE.Vector3 | null = null;
       let markerFade = 0;
       let patrolAngle = 0;
-      let attackSide: 1 | -1 = 1; // +1 attacks South goal (+Z), -1 attacks North goal (-Z)
+      let attackSide: 1 | -1 = 1;
       let dribbleTouchCooldown = 0;
       let goalCooldown = 0;
       let kickRequest = false;
@@ -241,7 +239,6 @@ export const CourtViewport = forwardRef<CourtViewportHandle, CourtViewportProps>
       });
       controls.addEventListener('end', () => {
         userDragging = false;
-        // Preserve user's chosen relative follow offset when in follow mode
         _followOffset.copy(camera.position).sub(controls.target);
       });
 
@@ -258,7 +255,6 @@ export const CourtViewport = forwardRef<CourtViewportHandle, CourtViewportProps>
         },
       };
 
-      // Keyboard input
       const keys: Record<string, boolean> = {};
       const onKeyDown = (e: KeyboardEvent) => {
         if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
@@ -282,7 +278,6 @@ export const CourtViewport = forwardRef<CourtViewportHandle, CourtViewportProps>
       window.addEventListener('keydown', onKeyDown);
       window.addEventListener('keyup', onKeyUp);
 
-      // Pointer click-to-walk on court (distinguish drag vs tap)
       let pointerDownPos = { x: 0, y: 0 };
       const raycaster = new THREE.Raycaster();
       const onPointerDown = (e: PointerEvent) => {
@@ -290,7 +285,7 @@ export const CourtViewport = forwardRef<CourtViewportHandle, CourtViewportProps>
       };
       const onPointerUp = (e: PointerEvent) => {
         const dist = Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y);
-        if (dist > 6) return; // Was an orbit drag
+        if (dist > 6) return;
         soundFX.unlock();
 
         const rect = renderer.domElement.getBoundingClientRect();
@@ -299,7 +294,7 @@ export const CourtViewport = forwardRef<CourtViewportHandle, CourtViewportProps>
         raycaster.setFromCamera(_pointerNdc, camera);
         if (raycaster.ray.intersectPlane(_rayPlane, _rayHit)) {
           const halfW = COURT_WIDTH / 2 - 0.5;
-          const halfL = COURT_LENGTH / 2 - 0.5;
+          const halfL = COURT_LENGTH / 2 - 0.8;
           if (Math.abs(_rayHit.x) <= halfW + 0.6 && Math.abs(_rayHit.z) <= halfL + 0.6) {
             const clampedX = THREE.MathUtils.clamp(_rayHit.x, -halfW, halfW);
             const clampedZ = THREE.MathUtils.clamp(_rayHit.z, -halfL, halfL);
@@ -359,7 +354,6 @@ export const CourtViewport = forwardRef<CourtViewportHandle, CourtViewportProps>
           if (dist < 1.35) {
             performKick(9.2, 3.6);
           } else {
-            // Walk directly to ball and kick it
             kickRequest = true;
           }
         },
@@ -376,7 +370,6 @@ export const CourtViewport = forwardRef<CourtViewportHandle, CourtViewportProps>
         },
       };
 
-      // Resize handling
       const onResize = () => {
         if (!container) return;
         const w = container.clientWidth || window.innerWidth;
@@ -384,17 +377,20 @@ export const CourtViewport = forwardRef<CourtViewportHandle, CourtViewportProps>
         camera.aspect = w / h;
         camera.updateProjectionMatrix();
         renderer.setSize(w, h);
-        renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+        renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 1.5));
       };
       window.addEventListener('resize', onResize);
 
-      // Clock & Loop (supports Software WebGL afterDraw pacing)
       const clock = new THREE.Clock();
       let frameId = 0;
       let disposed = false;
 
       function afterDraw(cb: () => void) {
         const gl = renderer.getContext() as WebGL2RenderingContext;
+        if (!gl.fenceSync) {
+          frameId = window.setTimeout(cb, 80);
+          return;
+        }
         const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
         gl.flush();
         const poll = () => {
@@ -427,20 +423,17 @@ export const CourtViewport = forwardRef<CourtViewportHandle, CourtViewportProps>
         if (dribbleTouchCooldown > 0) dribbleTouchCooldown = Math.max(0, dribbleTouchCooldown - simDt);
         if (goalCooldown > 0) goalCooldown = Math.max(0, goalCooldown - dt);
 
-        // Determine movement target direction
         let moveDirX = 0;
         let moveDirZ = 0;
         let wantSpeed = 0;
 
         if (animState.celebrateTimer > 0.4) {
-          // Pause briefly to celebrate goal!
           wantSpeed = 0;
         } else if (cfg.walkMode === 'manual') {
           const forward = (keys['KeyW'] || keys['ArrowUp'] ? -1 : 0) + (keys['KeyS'] || keys['ArrowDown'] ? 1 : 0);
           const strafe = (keys['KeyD'] || keys['ArrowRight'] ? 1 : 0) + (keys['KeyA'] || keys['ArrowLeft'] ? -1 : 0);
 
           if (forward !== 0 || strafe !== 0) {
-            // Camera-relative movement on XZ plane
             const camForwardX = -Math.sin(controls.getAzimuthalAngle());
             const camForwardZ = -Math.cos(controls.getAzimuthalAngle());
             const camRightX = Math.cos(controls.getAzimuthalAngle());
@@ -455,7 +448,6 @@ export const CourtViewport = forwardRef<CourtViewportHandle, CourtViewportProps>
               wantSpeed = 3.1;
             }
           } else if (kickRequest) {
-            // Walk toward ball to kick
             _toBall.set(ball.position.x - charPos.x, 0, ball.position.z - charPos.z);
             const dist = _toBall.length();
             if (dist < 0.85) {
@@ -482,7 +474,6 @@ export const CourtViewport = forwardRef<CourtViewportHandle, CourtViewportProps>
           }
         } else if (cfg.walkMode === 'patrol') {
           patrolAngle += simDt * 0.42;
-          // Smooth figure-8 around the court
           const targetX = Math.sin(patrolAngle) * 4.2;
           const targetZ = Math.sin(patrolAngle * 2) * 5.8;
           const dx = targetX - charPos.x;
@@ -494,23 +485,31 @@ export const CourtViewport = forwardRef<CourtViewportHandle, CourtViewportProps>
             wantSpeed = 2.55;
           }
         } else {
-          // 'auto-dribble': Smartly approach behind the ball relative to target goal and dribble/shoot!
+          // 'auto-dribble': Smartly dribble toward target goal or pull ball off sideline
           const targetGoalZ = attackSide * (COURT_LENGTH * 0.44);
-          _targetDir.set(0 - ball.position.x, 0, targetGoalZ - ball.position.z);
-          const distBallToGoal = _targetDir.length();
-          if (distBallToGoal > 0.01) _targetDir.divideScalar(distBallToGoal);
+          const nearWall = Math.abs(ball.position.x) > COURT_WIDTH / 2 - 0.9 || Math.abs(ball.position.z) > COURT_LENGTH * 0.44 - 0.9;
 
-          // Desired approach point 0.46m behind the ball
+          if (nearWall) {
+            // Aim back toward central attacking lane so ball never gets wedged on sidelines
+            _targetDir.set(0 - ball.position.x, 0, targetGoalZ * 0.55 - ball.position.z);
+          } else {
+            _targetDir.set(0 - ball.position.x, 0, targetGoalZ - ball.position.z);
+          }
+
+          const distBallToTarget = _targetDir.length();
+          if (distBallToTarget > 0.01) _targetDir.divideScalar(distBallToTarget);
+
+          const maxReachX = COURT_WIDTH / 2 - 0.2;
+          const maxReachZ = COURT_LENGTH * 0.44 - 0.15;
           _desiredPos.set(
-            ball.position.x - _targetDir.x * 0.46,
+            THREE.MathUtils.clamp(ball.position.x - _targetDir.x * 0.46, -maxReachX, maxReachX),
             0,
-            ball.position.z - _targetDir.z * 0.46,
+            THREE.MathUtils.clamp(ball.position.z - _targetDir.z * 0.46, -maxReachZ, maxReachZ),
           );
 
           const dx = _desiredPos.x - charPos.x;
           const dz = _desiredPos.z - charPos.z;
           const distToApproach = Math.hypot(dx, dz);
-
           const distToBall = Math.hypot(ball.position.x - charPos.x, ball.position.z - charPos.z);
 
           if (distToApproach > 0.12) {
@@ -523,10 +522,9 @@ export const CourtViewport = forwardRef<CourtViewportHandle, CourtViewportProps>
             wantSpeed = 2.65;
           }
 
-          // Shoot at goal when lined up in shooting zone!
+          const distBallToGoal = Math.hypot(0 - ball.position.x, targetGoalZ - ball.position.z);
           if (distToBall < 0.88 && distBallToGoal < 7.8 && animState.kickTimer <= 0 && dribbleTouchCooldown <= 0) {
-            // Aim slightly toward goal corners
-            const aimX = (Math.sin(animState.idleTime * 1.7) * 0.85) - ball.position.x;
+            const aimX = Math.sin(animState.idleTime * 1.7) * 0.85 - ball.position.x;
             const aimZ = targetGoalZ - ball.position.z;
             const aimLen = Math.hypot(aimX, aimZ) || 1;
             ball.velocity.x = (aimX / aimLen) * 8.6;
@@ -545,13 +543,11 @@ export const CourtViewport = forwardRef<CourtViewportHandle, CourtViewportProps>
           }
         }
 
-        // Manual kick button/spacebar trigger
         if (kickRequest && cfg.walkMode !== 'manual') {
           performKick(9.0, 3.4);
           kickRequest = false;
         }
 
-        // Smoothly accelerate/decelerate character speed & heading
         const targetSpeed = wantSpeed * cfg.speedMultiplier;
         charSpeed = THREE.MathUtils.damp(charSpeed, targetSpeed, 10, dt);
 
@@ -563,7 +559,6 @@ export const CourtViewport = forwardRef<CourtViewportHandle, CourtViewportProps>
           charYaw += deltaYaw * Math.min(1, dt * 10);
         }
 
-        // Advance character position on court and clamp inside boundaries
         charPos.x += Math.sin(charYaw) * charSpeed * dt;
         charPos.z += Math.cos(charYaw) * charSpeed * dt;
         const limitX = COURT_WIDTH / 2 - 0.15;
@@ -572,7 +567,7 @@ export const CourtViewport = forwardRef<CourtViewportHandle, CourtViewportProps>
         charPos.z = THREE.MathUtils.clamp(charPos.z, -limitZ, limitZ);
         character.root.rotation.y = charYaw;
 
-        // Character-to-Ball dribble collision!
+        // Character-to-Ball dribble collision
         const dxB = ball.position.x - charPos.x;
         const dzB = ball.position.z - charPos.z;
         const distB = Math.hypot(dxB, dzB);
@@ -581,11 +576,9 @@ export const CourtViewport = forwardRef<CourtViewportHandle, CourtViewportProps>
         if (distB < touchDist && ball.position.y < 1.1 && dribbleTouchCooldown <= 0) {
           const nx = distB > 0.001 ? dxB / distB : Math.sin(charYaw);
           const nz = distB > 0.001 ? dzB / distB : Math.cos(charYaw);
-          // Push ball out of feet
           ball.position.x = charPos.x + nx * (touchDist + 0.02);
           ball.position.z = charPos.z + nz * (touchDist + 0.02);
 
-          // Impart lively dribble tap
           const tapSpeed = Math.max(2.1, charSpeed * 1.38);
           ball.velocity.x = nx * tapSpeed;
           ball.velocity.z = nz * tapSpeed;
@@ -596,7 +589,6 @@ export const CourtViewport = forwardRef<CourtViewportHandle, CourtViewportProps>
           soundFX.playBallKick(0.45);
         }
 
-        // Update ball physics
         updateBallPhysics(ball, simDt, {
           onBounce: (vy) => soundFX.playBounce(vy),
           onGoal: (side) => {
@@ -613,7 +605,6 @@ export const CourtViewport = forwardRef<CourtViewportHandle, CourtViewportProps>
               isMoving: charSpeed > 0.15,
               lastGoalSide,
             });
-            // Reset ball softly to center circle after brief pause
             window.setTimeout(() => {
               if (!disposed) {
                 ball.position.set((Math.random() - 0.5) * 1.2, BALL_RADIUS + 0.6, 0);
@@ -623,7 +614,6 @@ export const CourtViewport = forwardRef<CourtViewportHandle, CourtViewportProps>
           },
         });
 
-        // Head gazes gently toward the ball
         const angleToBall = Math.atan2(ball.position.x - charPos.x, ball.position.z - charPos.z);
         let relHeadYaw = angleToBall - charYaw;
         while (relHeadYaw > Math.PI) relHeadYaw -= Math.PI * 2;
@@ -634,17 +624,14 @@ export const CourtViewport = forwardRef<CourtViewportHandle, CourtViewportProps>
         animState.speedNormalized = THREE.MathUtils.clamp(charSpeed / 2.6, 0, 1.35);
         updateCharacterKinematics(character, animState, dt);
 
-        // Fade click-target ring
         if (markerFade > 0) {
           markerFade = Math.max(0, markerFade - dt * 0.9);
           markerMat.opacity = markerFade * 0.75;
-          const pulseScale = 1 + (1 - markerFade) * 0.45;
-          targetMarker.scale.setScalar(pulseScale);
+          targetMarker.scale.setScalar(1 + (1 - markerFade) * 0.45);
         } else {
           markerMat.opacity = 0;
         }
 
-        // Report movement state change
         const isMovingNow = charSpeed > 0.15;
         if (isMovingNow !== lastReportedMoving) {
           lastReportedMoving = isMovingNow;
@@ -656,9 +643,7 @@ export const CourtViewport = forwardRef<CourtViewportHandle, CourtViewportProps>
           });
         }
 
-        // Smooth camera choreography
         if (activePreset === 'follow') {
-          // Track midpoint heavily weighted to character
           _camGoalTarget.set(
             charPos.x * 0.78 + ball.position.x * 0.22,
             0.95,

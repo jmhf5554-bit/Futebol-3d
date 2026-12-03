@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { CharacterFinish } from '../types/scene';
 
 export interface CharacterRig {
@@ -19,7 +20,7 @@ export interface CharacterRig {
   rightKnee: THREE.Group;
   rightAnkle: THREE.Group;
   contactShadow: THREE.Mesh;
-  primaryMaterial: THREE.MeshPhysicalMaterial;
+  primaryMaterial: THREE.MeshStandardMaterial;
   soleMaterial: THREE.MeshStandardMaterial;
   setFinish: (finish: CharacterFinish) => void;
   dispose: () => void;
@@ -27,9 +28,9 @@ export interface CharacterRig {
 
 export interface CharacterAnimationState {
   walkPhase: number;
-  speedNormalized: number; // 0 (idle) to 1+ (walking/jogging)
-  kickTimer: number; // > 0 when performing kick
-  celebrateTimer: number; // > 0 when celebrating a goal
+  speedNormalized: number;
+  kickTimer: number;
+  celebrateTimer: number;
   idleTime: number;
   headYawTarget: number;
   headPitchTarget: number;
@@ -41,14 +42,13 @@ function createLatheLimb(
   rMid: number,
   rTop: number,
   height: number,
-  radialSegments = 24,
+  radialSegments = 16,
 ): THREE.LatheGeometry {
   const pts: THREE.Vector2[] = [];
-  const steps = 12;
+  const steps = 8;
   for (let i = 0; i <= steps; i++) {
     const t = i / steps;
-    const y = -t * height; // builds downward from pivot at y = 0
-    // Smooth organic interpolation
+    const y = -t * height;
     const r =
       t < 0.5
         ? THREE.MathUtils.lerp(rTop, rMid, THREE.MathUtils.smoothstep(t * 2, 0, 1))
@@ -60,52 +60,58 @@ function createLatheLimb(
   return geo;
 }
 
+function bakeTransform(
+  geo: THREE.BufferGeometry,
+  pos: [number, number, number],
+  rot: [number, number, number] = [0, 0, 0],
+  scale: [number, number, number] = [1, 1, 1],
+): THREE.BufferGeometry {
+  const g = geo.index ? geo.toNonIndexed() : geo.clone();
+  const m = new THREE.Matrix4();
+  const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(rot[0], rot[1], rot[2]));
+  m.compose(
+    new THREE.Vector3(pos[0], pos[1], pos[2]),
+    q,
+    new THREE.Vector3(scale[0], scale[1], scale[2]),
+  );
+  g.applyMatrix4(m);
+  geo.dispose();
+  return g;
+}
+
 function buildSculptedHand(
   material: THREE.Material,
-  side: 1 | -1, // 1 = left (+X), -1 = right (-X)
+  side: 1 | -1,
   geometriesToDispose: THREE.BufferGeometry[],
 ): THREE.Group {
   const hand = new THREE.Group();
+  const parts: THREE.BufferGeometry[] = [];
 
-  // Soft rounded palm
-  const palmGeo = new THREE.SphereGeometry(0.056, 20, 16);
-  palmGeo.scale(0.95, 1.12, 0.56);
-  geometriesToDispose.push(palmGeo);
-  const palm = new THREE.Mesh(palmGeo, material);
-  palm.position.set(0, -0.05, 0);
-  palm.castShadow = true;
-  palm.receiveShadow = true;
-  hand.add(palm);
-
-  // Thumb + 4 fingers (matching reference pose!)
-  const fingerGeo = new THREE.CapsuleGeometry(0.013, 0.048, 8, 12);
-  const thumbGeo = new THREE.CapsuleGeometry(0.014, 0.036, 8, 12);
-  geometriesToDispose.push(fingerGeo, thumbGeo);
+  const palmRaw = new THREE.SphereGeometry(0.056, 14, 10);
+  parts.push(bakeTransform(palmRaw, [0, -0.05, 0], [0, 0, 0], [0.95, 1.12, 0.56]));
 
   const fingerOffsets = [
-    { x: -0.036 * side, y: -0.105, rotZ: 0.22 * side, scale: 0.92 }, // index
-    { x: -0.012 * side, y: -0.115, rotZ: 0.07 * side, scale: 1.05 }, // middle
-    { x: 0.014 * side, y: -0.112, rotZ: -0.06 * side, scale: 0.98 }, // ring
-    { x: 0.037 * side, y: -0.102, rotZ: -0.22 * side, scale: 0.82 }, // pinky
+    { x: -0.036 * side, y: -0.105, rotZ: 0.22 * side, scale: 0.92 },
+    { x: -0.012 * side, y: -0.115, rotZ: 0.07 * side, scale: 1.05 },
+    { x: 0.014 * side, y: -0.112, rotZ: -0.06 * side, scale: 0.98 },
+    { x: 0.037 * side, y: -0.102, rotZ: -0.22 * side, scale: 0.82 },
   ];
 
   fingerOffsets.forEach((f) => {
-    const finger = new THREE.Mesh(fingerGeo, material);
-    finger.position.set(f.x, f.y, 0.004);
-    finger.rotation.z = f.rotZ;
-    finger.rotation.x = 0.12;
-    finger.scale.setScalar(f.scale);
-    finger.castShadow = true;
-    hand.add(finger);
+    const fGeo = new THREE.CapsuleGeometry(0.013, 0.048, 4, 8);
+    parts.push(bakeTransform(fGeo, [f.x, f.y, 0.004], [0.12, 0, f.rotZ], [f.scale, f.scale, f.scale]));
   });
 
-  // Thumb angled inward/forward
-  const thumb = new THREE.Mesh(thumbGeo, material);
-  thumb.position.set(-0.052 * side, -0.055, 0.018);
-  thumb.rotation.z = 0.72 * side;
-  thumb.rotation.x = 0.25;
-  thumb.castShadow = true;
-  hand.add(thumb);
+  const thumbGeo = new THREE.CapsuleGeometry(0.014, 0.036, 4, 8);
+  parts.push(bakeTransform(thumbGeo, [-0.052 * side, -0.055, 0.018], [0.25, 0, 0.72 * side]));
+
+  const mergedHand = mergeGeometries(parts, false);
+  parts.forEach((p) => p.dispose());
+  geometriesToDispose.push(mergedHand);
+
+  const handMesh = new THREE.Mesh(mergedHand, material);
+  handMesh.castShadow = true;
+  hand.add(handMesh);
 
   return hand;
 }
@@ -117,42 +123,31 @@ function buildChunkyShoe(
 ): THREE.Group {
   const shoe = new THREE.Group();
 
-  // Bulbous upper shoe body (matches chunky rounded boots in reference image)
-  const heelGeo = new THREE.SphereGeometry(0.118, 24, 18);
-  heelGeo.scale(1.0, 0.88, 1.08);
-  geometriesToDispose.push(heelGeo);
-  const heel = new THREE.Mesh(heelGeo, bodyMat);
-  heel.position.set(0, -0.045, -0.01);
-  heel.castShadow = true;
-  heel.receiveShadow = true;
-  shoe.add(heel);
+  const heelRaw = new THREE.SphereGeometry(0.118, 16, 12);
+  const heel = bakeTransform(heelRaw, [0, -0.045, -0.01], [0, 0, 0], [1.0, 0.88, 1.08]);
 
-  // Rounded wide toe dome extending toward +Z (character faces +Z)
-  const toeGeo = new THREE.SphereGeometry(0.124, 24, 18);
-  toeGeo.scale(1.06, 0.76, 1.28);
-  geometriesToDispose.push(toeGeo);
-  const toe = new THREE.Mesh(toeGeo, bodyMat);
-  toe.position.set(0, -0.062, 0.095);
-  toe.castShadow = true;
-  toe.receiveShadow = true;
-  shoe.add(toe);
+  const toeRaw = new THREE.SphereGeometry(0.124, 16, 12);
+  const toe = bakeTransform(toeRaw, [0, -0.062, 0.095], [0, 0, 0], [1.06, 0.76, 1.28]);
 
-  // Ankle collar flare
-  const cuffGeo = new THREE.CylinderGeometry(0.088, 0.106, 0.075, 22);
-  geometriesToDispose.push(cuffGeo);
-  const cuff = new THREE.Mesh(cuffGeo, bodyMat);
-  cuff.position.set(0, 0.008, -0.005);
-  cuff.castShadow = true;
-  shoe.add(cuff);
+  const cuffRaw = new THREE.CylinderGeometry(0.088, 0.106, 0.075, 16);
+  const cuff = bakeTransform(cuffRaw, [0, 0.008, -0.005]);
 
-  // Flat bottom rubber outsole (varied roughness >= 0.25 from body)
-  const soleGeo = new THREE.CylinderGeometry(0.122, 0.128, 0.032, 24);
+  const upperMerged = mergeGeometries([heel, toe, cuff], false);
+  heel.dispose();
+  toe.dispose();
+  cuff.dispose();
+  geometriesToDispose.push(upperMerged);
+
+  const upperMesh = new THREE.Mesh(upperMerged, bodyMat);
+  upperMesh.castShadow = true;
+  shoe.add(upperMesh);
+
+  const soleGeo = new THREE.CylinderGeometry(0.122, 0.128, 0.032, 16);
   soleGeo.scale(1.06, 1, 1.56);
   geometriesToDispose.push(soleGeo);
   const sole = new THREE.Mesh(soleGeo, soleMat);
   sole.position.set(0, -0.132, 0.048);
   sole.castShadow = true;
-  sole.receiveShadow = true;
   shoe.add(sole);
 
   return shoe;
@@ -164,44 +159,39 @@ export function buildCharacterRig(
 ): CharacterRig {
   const geometriesToDispose: THREE.BufferGeometry[] = [];
 
-  const primaryMaterial = new THREE.MeshPhysicalMaterial({
+  // MeshStandardMaterial renders ~3x faster than MeshPhysicalMaterial while preserving rich studio shading
+  const primaryMaterial = new THREE.MeshStandardMaterial({
     color: 0xf1f3f6,
-    roughness: 0.74,
-    metalness: 0.02,
-    sheen: 0.35,
-    sheenRoughness: 0.65,
-    sheenColor: new THREE.Color(0xffffff),
+    roughness: 0.72,
+    metalness: 0.04,
+    envMapIntensity: 0.85,
   });
 
   const soleMaterial = new THREE.MeshStandardMaterial({
     color: 0xd9dfe8,
     roughness: 0.96,
     metalness: 0.0,
+    envMapIntensity: 0.5,
   });
 
   const applyFinish = (finish: CharacterFinish) => {
     if (finish === 'clay-white') {
       primaryMaterial.color.setHex(0xf1f3f6);
-      primaryMaterial.roughness = 0.74;
-      primaryMaterial.metalness = 0.02;
-      primaryMaterial.clearcoat = 0.0;
-      primaryMaterial.sheen = 0.35;
+      primaryMaterial.roughness = 0.72;
+      primaryMaterial.metalness = 0.04;
+      primaryMaterial.envMapIntensity = 0.85;
       soleMaterial.color.setHex(0xd6dce6);
     } else if (finish === 'gloss-vinyl') {
       primaryMaterial.color.setHex(0xf8fafc);
-      primaryMaterial.roughness = 0.2;
-      primaryMaterial.metalness = 0.06;
-      primaryMaterial.clearcoat = 0.92;
-      primaryMaterial.clearcoatRoughness = 0.1;
-      primaryMaterial.sheen = 0.0;
+      primaryMaterial.roughness = 0.18;
+      primaryMaterial.metalness = 0.08;
+      primaryMaterial.envMapIntensity = 1.35;
       soleMaterial.color.setHex(0x334155);
     } else {
       primaryMaterial.color.setHex(0xdbeafe);
-      primaryMaterial.roughness = 0.52;
-      primaryMaterial.metalness = 0.04;
-      primaryMaterial.clearcoat = 0.25;
-      primaryMaterial.clearcoatRoughness = 0.3;
-      primaryMaterial.sheen = 0.45;
+      primaryMaterial.roughness = 0.48;
+      primaryMaterial.metalness = 0.05;
+      primaryMaterial.envMapIntensity = 0.95;
       soleMaterial.color.setHex(0x93c5fd);
     }
     primaryMaterial.needsUpdate = true;
@@ -210,7 +200,6 @@ export function buildCharacterRig(
 
   const root = new THREE.Group();
 
-  // Contact shadow disc grounded at y = 0.004
   const shadowGeo = new THREE.PlaneGeometry(1.15, 1.15);
   geometriesToDispose.push(shadowGeo);
   const shadowMat = new THREE.MeshBasicMaterial({
@@ -224,27 +213,22 @@ export function buildCharacterRig(
   contactShadow.position.y = 0.004;
   root.add(contactShadow);
 
-  // Pelvis / hip center sits at y = 0.61 when standing flush on floor
   const bodyGroup = new THREE.Group();
   bodyGroup.position.set(0, 0.61, 0);
   root.add(bodyGroup);
 
-  // Pelvis rounded cap
-  const pelvisGeo = new THREE.SphereGeometry(0.205, 28, 20);
+  const pelvisGeo = new THREE.SphereGeometry(0.205, 18, 14);
   pelvisGeo.scale(1.06, 0.72, 0.88);
   geometriesToDispose.push(pelvisGeo);
   const pelvisMesh = new THREE.Mesh(pelvisGeo, primaryMaterial);
   pelvisMesh.position.set(0, 0.02, 0);
   pelvisMesh.castShadow = true;
-  pelvisMesh.receiveShadow = true;
   bodyGroup.add(pelvisMesh);
 
-  // Torso group pivoted at waist (y = 0.06 inside bodyGroup)
   const torsoGroup = new THREE.Group();
   torsoGroup.position.set(0, 0.05, 0);
   bodyGroup.add(torsoGroup);
 
-  // Sculpted smooth barrel torso via LatheGeometry (total height 0.48)
   const torsoPts = [
     new THREE.Vector2(0.01, 0.0),
     new THREE.Vector2(0.18, 0.015),
@@ -256,7 +240,7 @@ export function buildCharacterRig(
     new THREE.Vector2(0.068, 0.525),
     new THREE.Vector2(0.002, 0.535),
   ];
-  const torsoGeo = new THREE.LatheGeometry(torsoPts, 32);
+  const torsoGeo = new THREE.LatheGeometry(torsoPts, 20);
   torsoGeo.scale(1.08, 1.0, 0.82);
   torsoGeo.computeVertexNormals();
   geometriesToDispose.push(torsoGeo);
@@ -266,63 +250,58 @@ export function buildCharacterRig(
   torsoMesh.receiveShadow = true;
   torsoGroup.add(torsoMesh);
 
-  // Neck + Head group pivoted at y = 0.51 inside torsoGroup
   const headGroup = new THREE.Group();
   headGroup.position.set(0, 0.51, 0);
   torsoGroup.add(headGroup);
 
-  const neckGeo = new THREE.CylinderGeometry(0.072, 0.095, 0.1, 22);
-  geometriesToDispose.push(neckGeo);
-  const neckMesh = new THREE.Mesh(neckGeo, primaryMaterial);
-  neckMesh.position.set(0, 0.035, 0);
-  neckMesh.castShadow = true;
-  headGroup.add(neckMesh);
+  const neckRaw = new THREE.CylinderGeometry(0.072, 0.095, 0.1, 14);
+  const neckBaked = bakeTransform(neckRaw, [0, 0.035, 0]);
+  const headRaw = new THREE.SphereGeometry(0.315, 24, 18);
+  const headBaked = bakeTransform(headRaw, [0, 0.365, 0.01], [0, 0, 0], [1.0, 1.04, 0.98]);
+  const headMerged = mergeGeometries([neckBaked, headBaked], false);
+  neckBaked.dispose();
+  headBaked.dispose();
+  geometriesToDispose.push(headMerged);
 
-  // Large iconic stylized spherical head (radius ~0.315, slightly taller ovoid)
-  const headGeo = new THREE.SphereGeometry(0.315, 36, 28);
-  headGeo.scale(1.0, 1.04, 0.98);
-  geometriesToDispose.push(headGeo);
-  const headMesh = new THREE.Mesh(headGeo, primaryMaterial);
-  headMesh.position.set(0, 0.365, 0.01);
+  const headMesh = new THREE.Mesh(headMerged, primaryMaterial);
   headMesh.castShadow = true;
   headMesh.receiveShadow = true;
   headGroup.add(headMesh);
 
-  // Helper to build Left (+X) or Right (-X) Arm
   const buildArm = (side: 1 | -1) => {
     const shoulder = new THREE.Group();
     shoulder.position.set(0.245 * side, 0.42, 0);
     torsoGroup.add(shoulder);
 
-    const shoulderBallGeo = new THREE.SphereGeometry(0.074, 20, 16);
-    geometriesToDispose.push(shoulderBallGeo);
-    const shoulderBall = new THREE.Mesh(shoulderBallGeo, primaryMaterial);
-    shoulderBall.castShadow = true;
-    shoulder.add(shoulderBall);
+    const shoulderBallRaw = new THREE.SphereGeometry(0.074, 14, 10);
+    const shoulderBall = bakeTransform(shoulderBallRaw, [0, 0, 0]);
+    const upperArmRaw = createLatheLimb(0.056, 0.068, 0.072, 0.22, 14);
+    const upperArmBaked = bakeTransform(upperArmRaw, [0, 0, 0]);
+    const upperMerged = mergeGeometries([shoulderBall, upperArmBaked], false);
+    shoulderBall.dispose();
+    upperArmBaked.dispose();
+    geometriesToDispose.push(upperMerged);
 
-    const upperArmGeo = createLatheLimb(0.056, 0.068, 0.072, 0.22, 22);
-    geometriesToDispose.push(upperArmGeo);
-    const upperArm = new THREE.Mesh(upperArmGeo, primaryMaterial);
-    upperArm.castShadow = true;
-    upperArm.receiveShadow = true;
-    shoulder.add(upperArm);
+    const upperArmMesh = new THREE.Mesh(upperMerged, primaryMaterial);
+    upperArmMesh.castShadow = true;
+    shoulder.add(upperArmMesh);
 
     const elbow = new THREE.Group();
     elbow.position.set(0, -0.22, 0);
     shoulder.add(elbow);
 
-    const elbowBallGeo = new THREE.SphereGeometry(0.055, 18, 14);
-    geometriesToDispose.push(elbowBallGeo);
-    const elbowBall = new THREE.Mesh(elbowBallGeo, primaryMaterial);
-    elbowBall.castShadow = true;
-    elbow.add(elbowBall);
+    const elbowBallRaw = new THREE.SphereGeometry(0.055, 12, 10);
+    const elbowBall = bakeTransform(elbowBallRaw, [0, 0, 0]);
+    const forearmRaw = createLatheLimb(0.044, 0.053, 0.056, 0.21, 14);
+    const forearmBaked = bakeTransform(forearmRaw, [0, 0, 0]);
+    const forearmMerged = mergeGeometries([elbowBall, forearmBaked], false);
+    elbowBall.dispose();
+    forearmBaked.dispose();
+    geometriesToDispose.push(forearmMerged);
 
-    const forearmGeo = createLatheLimb(0.044, 0.053, 0.056, 0.21, 20);
-    geometriesToDispose.push(forearmGeo);
-    const forearm = new THREE.Mesh(forearmGeo, primaryMaterial);
-    forearm.castShadow = true;
-    forearm.receiveShadow = true;
-    elbow.add(forearm);
+    const forearmMesh = new THREE.Mesh(forearmMerged, primaryMaterial);
+    forearmMesh.castShadow = true;
+    elbow.add(forearmMesh);
 
     const hand = buildSculptedHand(primaryMaterial, side, geometriesToDispose);
     hand.position.set(0, -0.205, 0);
@@ -334,41 +313,40 @@ export function buildCharacterRig(
   const leftArm = buildArm(1);
   const rightArm = buildArm(-1);
 
-  // Helper to build Left (+X) or Right (-X) Leg
   const buildLeg = (side: 1 | -1) => {
     const hip = new THREE.Group();
     hip.position.set(0.118 * side, -0.02, 0);
     bodyGroup.add(hip);
 
-    const hipBallGeo = new THREE.SphereGeometry(0.095, 20, 16);
-    geometriesToDispose.push(hipBallGeo);
-    const hipBall = new THREE.Mesh(hipBallGeo, primaryMaterial);
-    hipBall.castShadow = true;
-    hip.add(hipBall);
+    const hipBallRaw = new THREE.SphereGeometry(0.095, 14, 10);
+    const hipBall = bakeTransform(hipBallRaw, [0, 0, 0]);
+    const thighRaw = createLatheLimb(0.084, 0.098, 0.102, 0.23, 16);
+    const thighBaked = bakeTransform(thighRaw, [0, 0, 0]);
+    const thighMerged = mergeGeometries([hipBall, thighBaked], false);
+    hipBall.dispose();
+    thighBaked.dispose();
+    geometriesToDispose.push(thighMerged);
 
-    const thighGeo = createLatheLimb(0.084, 0.098, 0.102, 0.23, 24);
-    geometriesToDispose.push(thighGeo);
-    const thigh = new THREE.Mesh(thighGeo, primaryMaterial);
-    thigh.castShadow = true;
-    thigh.receiveShadow = true;
-    hip.add(thigh);
+    const thighMesh = new THREE.Mesh(thighMerged, primaryMaterial);
+    thighMesh.castShadow = true;
+    hip.add(thighMesh);
 
     const knee = new THREE.Group();
     knee.position.set(0, -0.23, 0);
     hip.add(knee);
 
-    const kneeBallGeo = new THREE.SphereGeometry(0.082, 18, 14);
-    geometriesToDispose.push(kneeBallGeo);
-    const kneeBall = new THREE.Mesh(kneeBallGeo, primaryMaterial);
-    kneeBall.castShadow = true;
-    knee.add(kneeBall);
+    const kneeBallRaw = new THREE.SphereGeometry(0.082, 14, 10);
+    const kneeBall = bakeTransform(kneeBallRaw, [0, 0, 0]);
+    const shinRaw = createLatheLimb(0.082, 0.08, 0.085, 0.21, 16);
+    const shinBaked = bakeTransform(shinRaw, [0, 0, 0]);
+    const shinMerged = mergeGeometries([kneeBall, shinBaked], false);
+    kneeBall.dispose();
+    shinBaked.dispose();
+    geometriesToDispose.push(shinMerged);
 
-    const shinGeo = createLatheLimb(0.082, 0.08, 0.085, 0.21, 24);
-    geometriesToDispose.push(shinGeo);
-    const shin = new THREE.Mesh(shinGeo, primaryMaterial);
-    shin.castShadow = true;
-    shin.receiveShadow = true;
-    knee.add(shin);
+    const shinMesh = new THREE.Mesh(shinMerged, primaryMaterial);
+    shinMesh.castShadow = true;
+    knee.add(shinMesh);
 
     const ankle = new THREE.Group();
     ankle.position.set(0, -0.21, 0);
@@ -382,9 +360,6 @@ export function buildCharacterRig(
 
   const leftLeg = buildLeg(1);
   const rightLeg = buildLeg(-1);
-
-  // Total standing vertical check:
-  // bodyGroup y = 0.61 -> hip y = -0.02 (0.59) -> knee y = -0.23 (0.36) -> ankle y = -0.21 (0.15) -> sole bottom at -0.148 (~0.002 flush on court)
 
   const rig: CharacterRig = {
     root,
@@ -427,7 +402,6 @@ export function updateCharacterKinematics(
 ) {
   const moveBlend = THREE.MathUtils.clamp(state.speedNormalized, 0, 1);
 
-  // Advance walk phase smoothly when moving
   const strideFreq = 7.4;
   if (moveBlend > 0.02) {
     state.walkPhase += dt * strideFreq * (0.45 + 0.65 * moveBlend);
@@ -436,43 +410,34 @@ export function updateCharacterKinematics(
   const s = Math.sin(state.walkPhase);
   const c = Math.cos(state.walkPhase);
 
-  // Footstep sound trigger on zero-crossings during walk
   if (moveBlend > 0.25 && ((prevWalkSin <= 0 && s > 0) || (prevWalkSin >= 0 && s < 0))) {
     state.onFootstep?.();
   }
   prevWalkSin = s;
 
-  // Idle greeting pose (directly inspired by attached reference image:
-  // Right hand near hip, left arm raised forward waving gently!)
   const idleWave = Math.sin(state.idleTime * 2.6) * 0.14;
   const idleBreath = Math.sin(state.idleTime * 1.9) * 0.012;
 
-  // Walk targets
   const legSwing = 0.56 * moveBlend;
   const armSwing = 0.48 * moveBlend;
 
   const leftHipX = s * legSwing;
   const rightHipX = -s * legSwing;
 
-  // Knee bends more during forward swing recovery
   const leftKneeX = Math.max(0, -c * 0.68) * moveBlend + 0.08 * moveBlend;
   const rightKneeX = Math.max(0, c * 0.68) * moveBlend + 0.08 * moveBlend;
 
-  // Ankle roll
   const leftAnkleX = Math.sin(state.walkPhase + 0.8) * 0.22 * moveBlend;
   const rightAnkleX = Math.sin(state.walkPhase + Math.PI + 0.8) * 0.22 * moveBlend;
 
-  // Idle stance angles (standing slightly wide like the photo)
   const idleHipZ = 0.08;
 
-  // Kick overlay (right leg kicks forward!)
   let kickHipX = 0;
   let kickKneeX = 0;
   let kickTorsoLean = 0;
   let kickArmBalance = 0;
   if (state.kickTimer > 0) {
-    const kProgress = 1 - state.kickTimer / 0.34; // 0 -> 1
-    // Wind up (0..0.3), snap forward (0.3..0.65), settle (0.65..1.0)
+    const kProgress = 1 - state.kickTimer / 0.34;
     const swing =
       kProgress < 0.3
         ? THREE.MathUtils.lerp(0, 0.55, kProgress / 0.3)
@@ -485,7 +450,6 @@ export function updateCharacterKinematics(
     kickArmBalance = swing * 0.4;
   }
 
-  // Celebration overlay
   let celebFactor = 0;
   let celebJump = 0;
   if (state.celebrateTimer > 0) {
@@ -493,7 +457,6 @@ export function updateCharacterKinematics(
     celebJump = Math.abs(Math.sin(state.celebrateTimer * 10)) * 0.16 * celebFactor;
   }
 
-  // Blend Legs (Idle <-> Walk <-> Kick)
   const dampRate = 14;
   rig.leftHip.rotation.x = THREE.MathUtils.damp(
     rig.leftHip.rotation.x,
@@ -545,8 +508,6 @@ export function updateCharacterKinematics(
     dt,
   );
 
-  // Arms: Idle pose vs Walk swing vs Celebrate
-  // Reference photo: Right arm bent at elbow with hand on hip; Left arm raised forward waving
   const idleLeftShoulderX = -1.05 + idleWave * 0.35;
   const idleLeftShoulderZ = 0.25 + idleWave * 0.25;
   const idleLeftElbowX = -0.65;
@@ -597,7 +558,6 @@ export function updateCharacterKinematics(
     dt,
   );
 
-  // Pelvis vertical bounce (2x stride frequency) + sway
   const walkBob = Math.abs(c) * 0.045 * moveBlend;
   rig.bodyGroup.position.y = THREE.MathUtils.damp(
     rig.bodyGroup.position.y,
@@ -618,7 +578,6 @@ export function updateCharacterKinematics(
     dt,
   );
 
-  // Torso forward lean & counter-twist
   rig.torsoGroup.rotation.x = THREE.MathUtils.damp(
     rig.torsoGroup.rotation.x,
     0.09 * moveBlend + kickTorsoLean,
@@ -632,7 +591,6 @@ export function updateCharacterKinematics(
     dt,
   );
 
-  // Head look toward target (ball) + gentle idle tilt
   rig.headGroup.rotation.y = THREE.MathUtils.damp(
     rig.headGroup.rotation.y,
     THREE.MathUtils.clamp(state.headYawTarget, -0.55, 0.55),
@@ -646,7 +604,6 @@ export function updateCharacterKinematics(
     dt,
   );
 
-  // Contact shadow shrinks subtly during jump
   const shadowScale = THREE.MathUtils.clamp(1 - celebJump * 1.8, 0.72, 1);
   rig.contactShadow.scale.setScalar(shadowScale);
 }

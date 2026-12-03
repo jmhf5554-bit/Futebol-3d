@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { CourtStyle } from '../types/scene';
 import {
   COURT_LENGTH,
@@ -18,9 +19,23 @@ export interface CourtEnvironment {
   dispose: () => void;
 }
 
+function bake(
+  geo: THREE.BufferGeometry,
+  pos: [number, number, number],
+  rot: [number, number, number] = [0, 0, 0],
+): THREE.BufferGeometry {
+  const g = geo.index ? geo.toNonIndexed() : geo.clone();
+  const m = new THREE.Matrix4();
+  const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(rot[0], rot[1], rot[2]));
+  m.compose(new THREE.Vector3(pos[0], pos[1], pos[2]), q, new THREE.Vector3(1, 1, 1));
+  g.applyMatrix4(m);
+  geo.dispose();
+  return g;
+}
+
 function createGoalAssembly(
   zPos: number,
-  facingDir: 1 | -1, // 1 = opens toward +Z, -1 = opens toward -Z
+  facingDir: 1 | -1,
   postMat: THREE.Material,
   netMat: THREE.Material,
   geometries: THREE.BufferGeometry[],
@@ -33,79 +48,49 @@ function createGoalAssembly(
 
   const halfW = GOAL_WIDTH / 2;
   const r = 0.05;
-
-  // Left & right upright posts
-  const postGeo = new THREE.CylinderGeometry(r, r, GOAL_HEIGHT, 16);
-  geometries.push(postGeo);
-
-  const leftPost = new THREE.Mesh(postGeo, postMat);
-  leftPost.position.set(-halfW, GOAL_HEIGHT / 2, 0);
-  leftPost.castShadow = true;
-  goal.add(leftPost);
-
-  const rightPost = new THREE.Mesh(postGeo, postMat);
-  rightPost.position.set(halfW, GOAL_HEIGHT / 2, 0);
-  rightPost.castShadow = true;
-  goal.add(rightPost);
-
-  // Crossbar
-  const crossbarGeo = new THREE.CylinderGeometry(r, r, GOAL_WIDTH + r * 2, 16);
-  geometries.push(crossbarGeo);
-  const crossbar = new THREE.Mesh(crossbarGeo, postMat);
-  crossbar.rotation.z = Math.PI / 2;
-  crossbar.position.set(0, GOAL_HEIGHT, 0);
-  crossbar.castShadow = true;
-  goal.add(crossbar);
-
-  // Back base bar & side base bars (extending toward -Z in local space)
-  const backBaseGeo = new THREE.CylinderGeometry(0.036, 0.036, GOAL_WIDTH, 12);
-  geometries.push(backBaseGeo);
-  const backBase = new THREE.Mesh(backBaseGeo, postMat);
-  backBase.rotation.z = Math.PI / 2;
-  backBase.position.set(0, 0.036, -GOAL_DEPTH);
-  goal.add(backBase);
-
-  const sideBaseGeo = new THREE.CylinderGeometry(0.036, 0.036, GOAL_DEPTH, 12);
-  geometries.push(sideBaseGeo);
-  [-halfW, halfW].forEach((x) => {
-    const sb = new THREE.Mesh(sideBaseGeo, postMat);
-    sb.rotation.x = Math.PI / 2;
-    sb.position.set(x, 0.036, -GOAL_DEPTH / 2);
-    goal.add(sb);
-  });
-
-  // Angled top-back stanchion tubes
-  const braceLen = Math.hypot(GOAL_HEIGHT, GOAL_DEPTH * 0.25);
-  const braceGeo = new THREE.CylinderGeometry(0.032, 0.032, braceLen, 12);
-  geometries.push(braceGeo);
   const topDepth = GOAL_DEPTH * 0.68;
+  const tubeParts: THREE.BufferGeometry[] = [];
 
-  const topBackGeo = new THREE.CylinderGeometry(0.032, 0.032, GOAL_WIDTH, 12);
-  geometries.push(topBackGeo);
-  const topBack = new THREE.Mesh(topBackGeo, postMat);
-  topBack.rotation.z = Math.PI / 2;
-  topBack.position.set(0, GOAL_HEIGHT, -topDepth);
-  goal.add(topBack);
+  // Posts & Crossbar
+  tubeParts.push(bake(new THREE.CylinderGeometry(r, r, GOAL_HEIGHT, 10), [-halfW, GOAL_HEIGHT / 2, 0]));
+  tubeParts.push(bake(new THREE.CylinderGeometry(r, r, GOAL_HEIGHT, 10), [halfW, GOAL_HEIGHT / 2, 0]));
+  tubeParts.push(
+    bake(new THREE.CylinderGeometry(r, r, GOAL_WIDTH + r * 2, 10), [0, GOAL_HEIGHT, 0], [0, 0, Math.PI / 2]),
+  );
 
-  const topSideGeo = new THREE.CylinderGeometry(0.032, 0.032, topDepth, 12);
-  geometries.push(topSideGeo);
+  // Back base & side base
+  tubeParts.push(
+    bake(new THREE.CylinderGeometry(0.036, 0.036, GOAL_WIDTH, 8), [0, 0.036, -GOAL_DEPTH], [0, 0, Math.PI / 2]),
+  );
   [-halfW, halfW].forEach((x) => {
-    const ts = new THREE.Mesh(topSideGeo, postMat);
-    ts.rotation.x = Math.PI / 2;
-    ts.position.set(x, GOAL_HEIGHT, -topDepth / 2);
-    goal.add(ts);
-
-    // Back diagonal drop
+    tubeParts.push(
+      bake(new THREE.CylinderGeometry(0.036, 0.036, GOAL_DEPTH, 8), [x, 0.036, -GOAL_DEPTH / 2], [Math.PI / 2, 0, 0]),
+    );
+    tubeParts.push(
+      bake(new THREE.CylinderGeometry(0.032, 0.032, topDepth, 8), [x, GOAL_HEIGHT, -topDepth / 2], [Math.PI / 2, 0, 0]),
+    );
     const diagLen = Math.hypot(GOAL_HEIGHT, GOAL_DEPTH - topDepth);
-    const diagGeo = new THREE.CylinderGeometry(0.03, 0.03, diagLen, 12);
-    geometries.push(diagGeo);
-    const diag = new THREE.Mesh(diagGeo, postMat);
-    diag.position.set(x, GOAL_HEIGHT / 2, -(GOAL_DEPTH + topDepth) / 2);
-    diag.rotation.x = Math.atan2(GOAL_DEPTH - topDepth, GOAL_HEIGHT);
-    goal.add(diag);
+    tubeParts.push(
+      bake(
+        new THREE.CylinderGeometry(0.03, 0.03, diagLen, 8),
+        [x, GOAL_HEIGHT / 2, -(GOAL_DEPTH + topDepth) / 2],
+        [Math.atan2(GOAL_DEPTH - topDepth, GOAL_HEIGHT), 0, 0],
+      ),
+    );
   });
+  tubeParts.push(
+    bake(new THREE.CylinderGeometry(0.032, 0.032, GOAL_WIDTH, 8), [0, GOAL_HEIGHT, -topDepth], [0, 0, Math.PI / 2]),
+  );
 
-  // Net panels (back, left, right, top)
+  const mergedFrame = mergeGeometries(tubeParts, false);
+  tubeParts.forEach((p) => p.dispose());
+  geometries.push(mergedFrame);
+
+  const frameMesh = new THREE.Mesh(mergedFrame, postMat);
+  frameMesh.castShadow = true;
+  goal.add(frameMesh);
+
+  // Net panels
   const backNetGeo = new THREE.PlaneGeometry(GOAL_WIDTH, GOAL_HEIGHT);
   geometries.push(backNetGeo);
   const backNet = new THREE.Mesh(backNetGeo, netMat);
@@ -141,10 +126,10 @@ export function buildCourtEnvironment(
   const materials: THREE.Material[] = [];
   const textures: THREE.Texture[] = [];
 
-  // 1. Vast surrounding park ground (y = -0.06 so zero Z-fighting)
+  // 1. Surrounding park ground
   const parkTex = createParkGroundTexture(maxAnisotropy);
   textures.push(parkTex);
-  const parkGeo = new THREE.CircleGeometry(95, 64);
+  const parkGeo = new THREE.CircleGeometry(90, 40);
   geometries.push(parkGeo);
   const parkMat = new THREE.MeshStandardMaterial({
     map: parkTex,
@@ -155,10 +140,10 @@ export function buildCourtEnvironment(
   const parkGround = new THREE.Mesh(parkGeo, parkMat);
   parkGround.rotation.x = -Math.PI / 2;
   parkGround.position.y = -0.06;
-  parkGround.receiveShadow = true;
+  parkGround.receiveShadow = false; // Court slab receives crisp shadows; park doesn't need per-pixel shadow lookup
   group.add(parkGround);
 
-  // 2. Concrete Plaza Apron around court (y = -0.03)
+  // 2. Concrete Plaza Apron
   const apronGeo = new THREE.BoxGeometry(COURT_WIDTH + 3.4, 0.06, COURT_LENGTH + 3.4);
   geometries.push(apronGeo);
   const apronMat = new THREE.MeshStandardMaterial({
@@ -172,8 +157,7 @@ export function buildCourtEnvironment(
   apron.receiveShadow = true;
   group.add(apron);
 
-  // 3. Main Court Playing Surface (flush top at y = 0.0)
-  // Note: Texture drawn 2048 (along length) x 1024 (along width), so PlaneGeometry(COURT_LENGTH, COURT_WIDTH) rotated -PI/2 X and PI/2 Y
+  // 3. Main Court Playing Surface
   let currentCourtTex = createCourtTexture(initialStyle, maxAnisotropy);
   const courtGeo = new THREE.PlaneGeometry(COURT_LENGTH, COURT_WIDTH);
   geometries.push(courtGeo);
@@ -195,7 +179,7 @@ export function buildCourtEnvironment(
   courtFloor.receiveShadow = true;
   group.add(courtFloor);
 
-  // 4. Goals at North (-Z) and South (+Z) ends (placed at field line ~9.65m from center)
+  // 4. Goals (merged frame geometry)
   const postMat = new THREE.MeshStandardMaterial({
     color: 0xf8fafc,
     roughness: 0.35,
@@ -206,18 +190,18 @@ export function buildCourtEnvironment(
   const netMat = new THREE.MeshStandardMaterial({
     map: netTex,
     transparent: true,
-    opacity: 0.82,
+    opacity: 0.8,
     side: THREE.DoubleSide,
     roughness: 0.85,
     depthWrite: false,
   });
   materials.push(postMat, netMat);
 
-  const goalLineZ = COURT_LENGTH * 0.44; // Matches padX = 6% margin inside texture!
+  const goalLineZ = COURT_LENGTH * 0.44;
   group.add(createGoalAssembly(-goalLineZ, 1, postMat, netMat, geometries));
   group.add(createGoalAssembly(goalLineZ, -1, postMat, netMat, geometries));
 
-  // 5. Low Perimeter Side Rails & Corner Posts (keeps ball in play visually)
+  // 5. Merged Perimeter Curbs & Top Side Rails
   const railMat = new THREE.MeshStandardMaterial({
     color: 0x334155,
     roughness: 0.45,
@@ -231,30 +215,24 @@ export function buildCourtEnvironment(
   materials.push(railMat, curbMat);
 
   const sideX = COURT_WIDTH / 2 + 0.55;
-  const sideCurbGeo = new THREE.BoxGeometry(0.18, 0.16, COURT_LENGTH + 1.1);
-  const endCurbGeo = new THREE.BoxGeometry(COURT_WIDTH + 1.2, 0.16, 0.18);
-  geometries.push(sideCurbGeo, endCurbGeo);
-
-  [-sideX, sideX].forEach((x) => {
-    const curb = new THREE.Mesh(sideCurbGeo, curbMat);
-    curb.position.set(x, 0.08, 0);
-    curb.castShadow = true;
-    curb.receiveShadow = true;
-    group.add(curb);
-  });
-
   const endZ = COURT_LENGTH / 2 + 0.55;
-  [-endZ, endZ].forEach((z) => {
-    const curb = new THREE.Mesh(endCurbGeo, curbMat);
-    curb.position.set(0, 0.08, z);
-    curb.castShadow = true;
-    curb.receiveShadow = true;
-    group.add(curb);
-  });
 
-  // Side fence posts via InstancedMesh (>20 posts)
+  const curbParts = [
+    bake(new THREE.BoxGeometry(0.18, 0.16, COURT_LENGTH + 1.1), [-sideX, 0.08, 0]),
+    bake(new THREE.BoxGeometry(0.18, 0.16, COURT_LENGTH + 1.1), [sideX, 0.08, 0]),
+    bake(new THREE.BoxGeometry(COURT_WIDTH + 1.2, 0.16, 0.18), [0, 0.08, -endZ]),
+    bake(new THREE.BoxGeometry(COURT_WIDTH + 1.2, 0.16, 0.18), [0, 0.08, endZ]),
+  ];
+  const mergedCurbs = mergeGeometries(curbParts, false);
+  curbParts.forEach((p) => p.dispose());
+  geometries.push(mergedCurbs);
+  const curbMesh = new THREE.Mesh(mergedCurbs, curbMat);
+  curbMesh.receiveShadow = true;
+  group.add(curbMesh);
+
+  // Fence posts via InstancedMesh
   const postHeight = 1.05;
-  const fencePostGeo = new THREE.CylinderGeometry(0.038, 0.042, postHeight, 10);
+  const fencePostGeo = new THREE.CylinderGeometry(0.038, 0.042, postHeight, 8);
   geometries.push(fencePostGeo);
   const fencePositions: THREE.Vector3[] = [];
   for (let z = -endZ; z <= endZ + 0.01; z += 2.88) {
@@ -262,7 +240,6 @@ export function buildCourtEnvironment(
     fencePositions.push(new THREE.Vector3(sideX, postHeight / 2, z));
   }
   const fenceInstanced = new THREE.InstancedMesh(fencePostGeo, railMat, fencePositions.length);
-  fenceInstanced.castShadow = true;
   const dummy = new THREE.Object3D();
   fencePositions.forEach((pos, idx) => {
     dummy.position.copy(pos);
@@ -275,31 +252,18 @@ export function buildCourtEnvironment(
   fenceInstanced.computeBoundingSphere();
   group.add(fenceInstanced);
 
-  // Top horizontal side rails
-  const topRailGeo = new THREE.CylinderGeometry(0.028, 0.028, COURT_LENGTH + 1.1, 10);
-  geometries.push(topRailGeo);
-  [-sideX, sideX].forEach((x) => {
-    const rail = new THREE.Mesh(topRailGeo, railMat);
-    rail.rotation.x = Math.PI / 2;
-    rail.position.set(x, postHeight, 0);
-    rail.castShadow = true;
-    group.add(rail);
-  });
+  const railParts = [
+    bake(new THREE.CylinderGeometry(0.028, 0.028, COURT_LENGTH + 1.1, 8), [-sideX, postHeight, 0], [Math.PI / 2, 0, 0]),
+    bake(new THREE.CylinderGeometry(0.028, 0.028, COURT_LENGTH + 1.1, 8), [sideX, postHeight, 0], [Math.PI / 2, 0, 0]),
+  ];
+  const mergedRails = mergeGeometries(railParts, false);
+  railParts.forEach((p) => p.dispose());
+  geometries.push(mergedRails);
+  group.add(new THREE.Mesh(mergedRails, railMat));
 
-  // 6. 4 Corner Floodlight Poles
-  const poleGeo = new THREE.CylinderGeometry(0.07, 0.11, 6.2, 12);
-  const headGeo = new THREE.BoxGeometry(0.75, 0.24, 0.3);
-  const lensGeo = new THREE.PlaneGeometry(0.66, 0.18);
-  geometries.push(poleGeo, headGeo, lensGeo);
-
-  const lensMat = new THREE.MeshStandardMaterial({
-    color: 0xfffbeb,
-    emissive: 0xfef3c7,
-    emissiveIntensity: 1.4,
-    roughness: 0.2,
-  });
-  materials.push(lensMat);
-
+  // 6. 4 Corner Floodlight Poles (merged static parts)
+  const poleParts: THREE.BufferGeometry[] = [];
+  const lensParts: THREE.BufferGeometry[] = [];
   const lightCorners = [
     [-sideX - 0.5, -endZ - 0.5],
     [sideX + 0.5, -endZ - 0.5],
@@ -307,61 +271,59 @@ export function buildCourtEnvironment(
     [sideX + 0.5, endZ + 0.5],
   ];
   lightCorners.forEach(([lx, lz]) => {
-    const poleGroup = new THREE.Group();
-    poleGroup.position.set(lx, 0, lz);
-    poleGroup.lookAt(0, 0, 0);
-
-    const mast = new THREE.Mesh(poleGeo, railMat);
-    mast.position.y = 3.1;
-    mast.castShadow = true;
-    poleGroup.add(mast);
-
-    const head = new THREE.Mesh(headGeo, railMat);
-    head.position.set(0, 6.15, 0.15);
-    head.rotation.x = 0.45;
-    poleGroup.add(head);
-
-    const lens = new THREE.Mesh(lensGeo, lensMat);
-    lens.position.set(0, 6.08, 0.27);
-    lens.rotation.x = Math.PI / 2 + 0.45;
-    poleGroup.add(lens);
-
-    group.add(poleGroup);
+    const yaw = Math.atan2(-lx, -lz);
+    poleParts.push(bake(new THREE.CylinderGeometry(0.07, 0.11, 6.2, 8), [lx, 3.1, lz]));
+    const headOffsetX = Math.sin(yaw) * 0.15;
+    const headOffsetZ = Math.cos(yaw) * 0.15;
+    poleParts.push(bake(new THREE.BoxGeometry(0.75, 0.24, 0.3), [lx + headOffsetX, 6.15, lz + headOffsetZ], [0, yaw, 0]));
+    lensParts.push(
+      bake(
+        new THREE.PlaneGeometry(0.66, 0.18),
+        [lx + headOffsetX * 1.6, 6.04, lz + headOffsetZ * 1.6],
+        [Math.PI / 2 + 0.45, yaw, 0],
+      ),
+    );
   });
 
-  // 7. Two Sideline Benches outside the rail
+  const mergedPoles = mergeGeometries(poleParts, false);
+  const mergedLenses = mergeGeometries(lensParts, false);
+  poleParts.forEach((p) => p.dispose());
+  lensParts.forEach((p) => p.dispose());
+  geometries.push(mergedPoles, mergedLenses);
+
+  const lensMat = new THREE.MeshBasicMaterial({ color: 0xfef3c7 });
+  materials.push(lensMat);
+  group.add(new THREE.Mesh(mergedPoles, railMat));
+  group.add(new THREE.Mesh(mergedLenses, lensMat));
+
+  // 7. Two Sideline Benches (merged planks + legs)
   const woodMat = new THREE.MeshStandardMaterial({
     color: 0xb45309,
     roughness: 0.72,
     metalness: 0.02,
   });
   materials.push(woodMat);
-  const benchPlankGeo = new THREE.BoxGeometry(0.45, 0.06, 2.8);
-  const benchLegGeo = new THREE.BoxGeometry(0.36, 0.4, 0.08);
-  geometries.push(benchPlankGeo, benchLegGeo);
 
+  const plankParts: THREE.BufferGeometry[] = [];
+  const legParts: THREE.BufferGeometry[] = [];
   [-4.2, 4.2].forEach((bz) => {
-    const bench = new THREE.Group();
-    bench.position.set(sideX + 0.85, 0, bz);
-    const plank = new THREE.Mesh(benchPlankGeo, woodMat);
-    plank.position.y = 0.42;
-    plank.castShadow = true;
-    plank.receiveShadow = true;
-    bench.add(plank);
-
-    [-1.0, 1.0].forEach((lz) => {
-      const leg = new THREE.Mesh(benchLegGeo, railMat);
-      leg.position.set(0, 0.2, lz);
-      leg.castShadow = true;
-      bench.add(leg);
-    });
-    group.add(bench);
+    const bx = sideX + 0.85;
+    plankParts.push(bake(new THREE.BoxGeometry(0.45, 0.06, 2.8), [bx, 0.42, bz]));
+    legParts.push(bake(new THREE.BoxGeometry(0.36, 0.4, 0.08), [bx, 0.2, bz - 1.0]));
+    legParts.push(bake(new THREE.BoxGeometry(0.36, 0.4, 0.08), [bx, 0.2, bz + 1.0]));
   });
+  const mergedPlanks = mergeGeometries(plankParts, false);
+  const mergedLegs = mergeGeometries(legParts, false);
+  plankParts.forEach((p) => p.dispose());
+  legParts.forEach((p) => p.dispose());
+  geometries.push(mergedPlanks, mergedLegs);
+  group.add(new THREE.Mesh(mergedPlanks, woodMat));
+  group.add(new THREE.Mesh(mergedLegs, railMat));
 
-  // 8. Surrounding Park Trees (InstancedMesh trunks + foliage crowns with tint & scale variation)
-  const treeCount = 26;
-  const trunkGeo = new THREE.CylinderGeometry(0.16, 0.24, 1.8, 10);
-  const crownGeo = new THREE.DodecahedronGeometry(1.15, 1);
+  // 8. Surrounding Park Trees (InstancedMesh, zero shadow overhead on outer perimeter)
+  const treeCount = 20;
+  const trunkGeo = new THREE.CylinderGeometry(0.16, 0.24, 1.8, 7);
+  const crownGeo = new THREE.DodecahedronGeometry(1.15, 0);
   geometries.push(trunkGeo, crownGeo);
 
   const trunkMat = new THREE.MeshStandardMaterial({ color: 0x78553a, roughness: 0.9 });
@@ -370,9 +332,6 @@ export function buildCourtEnvironment(
 
   const trunks = new THREE.InstancedMesh(trunkGeo, trunkMat, treeCount);
   const crowns = new THREE.InstancedMesh(crownGeo, crownMat, treeCount);
-  trunks.castShadow = true;
-  crowns.castShadow = true;
-  crowns.receiveShadow = true;
 
   const paletteGreens = [
     new THREE.Color(0x4d7c3f),
@@ -383,10 +342,10 @@ export function buildCourtEnvironment(
 
   for (let i = 0; i < treeCount; i++) {
     const angle = (i / treeCount) * Math.PI * 2 + (i % 2) * 0.08;
-    const radius = 18.5 + (i % 3) * 4.2;
+    const radius = 19.0 + (i % 3) * 4.0;
     const tx = Math.cos(angle) * radius;
     const tz = Math.sin(angle) * (radius * 1.15);
-    const scale = 0.85 + ((i * 7) % 10) * 0.03; // ±15% variation
+    const scale = 0.85 + ((i * 7) % 10) * 0.03;
 
     dummy.position.set(tx, 0.85 * scale - 0.06, tz);
     dummy.rotation.set(0, angle, 0);
