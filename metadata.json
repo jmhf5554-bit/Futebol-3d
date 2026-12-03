@@ -1,0 +1,6 @@
+{
+  "name": "Boneco 3D na Quadra",
+  "description": "Cena 3D interativa com boneco estilizado caminhando e driblando uma bola em uma quadra poliesportiva.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

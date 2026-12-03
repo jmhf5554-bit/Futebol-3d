@@ -1,0 +1,759 @@
+import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { soundFX } from '../scene/audio';
+import { BALL_RADIUS, buildBallAssembly, updateBallPhysics } from '../scene/ball';
+import {
+  buildCharacterRig,
+  updateCharacterKinematics,
+  type CharacterAnimationState,
+} from '../scene/character';
+import { buildCourtEnvironment } from '../scene/court';
+import { COURT_LENGTH, COURT_WIDTH, createContactShadowTexture } from '../scene/textures';
+import type { CameraPreset, SceneConfig, SceneTelemetry, WalkMode } from '../types/scene';
+
+export interface CourtViewportHandle {
+  kickBall: () => void;
+  resetScene: () => void;
+}
+
+interface CourtViewportProps {
+  config: SceneConfig;
+  onModeAutoSwitch: (mode: WalkMode) => void;
+  onTelemetryChange: (telemetry: SceneTelemetry) => void;
+}
+
+// Reusable math helpers outside render loop (zero GC)
+const _toBall = new THREE.Vector3();
+const _desiredPos = new THREE.Vector3();
+const _targetDir = new THREE.Vector3();
+const _camGoalPos = new THREE.Vector3();
+const _camGoalTarget = new THREE.Vector3();
+const _followOffset = new THREE.Vector3(5.6, 4.1, 6.8);
+const _pointerNdc = new THREE.Vector2();
+const _rayPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+const _rayHit = new THREE.Vector3();
+
+function detectSoftwareGl(): boolean {
+  const canvas = document.createElement('canvas');
+  const gl = canvas.getContext('webgl2');
+  if (!gl) return true;
+  const ext = gl.getExtension('WEBGL_debug_renderer_info');
+  const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
+  const gpu = String(gl.getParameter(param));
+  gl.getExtension('WEBGL_lose_context')?.loseContext();
+  return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+}
+
+export const CourtViewport = forwardRef<CourtViewportHandle, CourtViewportProps>(
+  function CourtViewport({ config, onModeAutoSwitch, onTelemetryChange }, ref) {
+    const mountRef = useRef<HTMLDivElement | null>(null);
+    const [contextLost, setContextLost] = useState(false);
+
+    // Keep latest props in refs so WebGL lifecycle never tears down
+    const configRef = useRef<SceneConfig>(config);
+    configRef.current = config;
+
+    const callbacksRef = useRef({ onModeAutoSwitch, onTelemetryChange });
+    callbacksRef.current = { onModeAutoSwitch, onTelemetryChange };
+
+    const actionsRef = useRef<{
+      kick: () => void;
+      reset: () => void;
+      applyCourtStyle: (s: SceneConfig['courtStyle']) => void;
+      applyCharFinish: (f: SceneConfig['characterFinish']) => void;
+      applyBallType: (b: SceneConfig['ballType']) => void;
+      triggerPreset: (p: CameraPreset) => void;
+    } | null>(null);
+
+    useImperativeHandle(ref, () => ({
+      kickBall: () => {
+        soundFX.unlock();
+        actionsRef.current?.kick();
+      },
+      resetScene: () => {
+        soundFX.unlock();
+        actionsRef.current?.reset();
+      },
+    }));
+
+    // Sync runtime style updates without recreating WebGL context
+    useEffect(() => {
+      soundFX.enabled = config.soundEnabled;
+      actionsRef.current?.applyCourtStyle(config.courtStyle);
+    }, [config.courtStyle, config.soundEnabled]);
+
+    useEffect(() => {
+      actionsRef.current?.applyCharFinish(config.characterFinish);
+    }, [config.characterFinish]);
+
+    useEffect(() => {
+      actionsRef.current?.applyBallType(config.ballType);
+    }, [config.ballType]);
+
+    useEffect(() => {
+      actionsRef.current?.triggerPreset(config.cameraPreset);
+    }, [config.cameraPreset]);
+
+    useEffect(() => {
+      const container = mountRef.current;
+      if (!container) return;
+
+      const isSoftwareGl = detectSoftwareGl();
+
+      const renderer = new THREE.WebGLRenderer({
+        antialias: !isSoftwareGl,
+        powerPreference: 'high-performance',
+      });
+      renderer.outputColorSpace = THREE.SRGBColorSpace;
+      renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      renderer.toneMappingExposure = 1.08;
+      renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+      renderer.shadowMap.enabled = !isSoftwareGl;
+      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      renderer.setSize(container.clientWidth || window.innerWidth, container.clientHeight || window.innerHeight);
+
+      renderer.domElement.style.display = 'block';
+      renderer.domElement.style.width = '100%';
+      renderer.domElement.style.height = '100%';
+      container.appendChild(renderer.domElement);
+
+      const handleContextLost = (e: Event) => {
+        e.preventDefault();
+        setContextLost(true);
+      };
+      const handleContextRestored = () => {
+        setContextLost(false);
+      };
+      renderer.domElement.addEventListener('webglcontextlost', handleContextLost);
+      renderer.domElement.addEventListener('webglcontextrestored', handleContextRestored);
+
+      const scene = new THREE.Scene();
+      const skyColor = new THREE.Color(0xd9e6f2);
+      scene.background = skyColor;
+      scene.fog = new THREE.Fog(0xd9e6f2, 30, 88);
+
+      // Mandatory RoomEnvironment studio reflections
+      const pmremGenerator = new THREE.PMREMGenerator(renderer);
+      const envRT = pmremGenerator.fromScene(new RoomEnvironment(), 0.04);
+      scene.environment = envRT.texture;
+      pmremGenerator.dispose();
+
+      const camera = new THREE.PerspectiveCamera(
+        46,
+        (container.clientWidth || window.innerWidth) / (container.clientHeight || window.innerHeight),
+        0.1,
+        180,
+      );
+      camera.position.set(6.2, 4.4, 8.2);
+
+      const controls = new OrbitControls(camera, renderer.domElement);
+      controls.enableDamping = !isSoftwareGl;
+      controls.dampingFactor = 0.06;
+      controls.minDistance = 2.2;
+      controls.maxDistance = 32;
+      controls.minPolarAngle = 0.22;
+      controls.maxPolarAngle = Math.PI / 2 - 0.05;
+      controls.target.set(0, 0.9, 0.5);
+
+      // 3-Point + Hemisphere Lighting Rig
+      const hemiLight = new THREE.HemisphereLight(0xdbeafe, 0x64748b, 0.82);
+      scene.add(hemiLight);
+
+      const sunLight = new THREE.DirectionalLight(0xfff4e0, 1.85);
+      sunLight.position.set(11, 18, 9);
+      sunLight.castShadow = true;
+      sunLight.shadow.mapSize.width = 2048;
+      sunLight.shadow.mapSize.height = 2048;
+      sunLight.shadow.camera.near = 1;
+      sunLight.shadow.camera.far = 48;
+      const d = 15;
+      sunLight.shadow.camera.left = -d;
+      sunLight.shadow.camera.right = d;
+      sunLight.shadow.camera.top = d;
+      sunLight.shadow.camera.bottom = -d;
+      sunLight.shadow.bias = -0.0005;
+      sunLight.shadow.normalBias = 0.02;
+      scene.add(sunLight);
+
+      const rimLight = new THREE.DirectionalLight(0xc7d2fe, 0.55);
+      rimLight.position.set(-10, 8, -12);
+      scene.add(rimLight);
+
+      // Build Scene Entities
+      const maxAnisotropy = renderer.capabilities.getMaxAnisotropy();
+      const contactShadowTex = createContactShadowTexture();
+
+      const courtEnv = buildCourtEnvironment(maxAnisotropy, configRef.current.courtStyle);
+      scene.add(courtEnv.group);
+
+      const character = buildCharacterRig(contactShadowTex, configRef.current.characterFinish);
+      character.root.position.set(0, 0, -1.2);
+      scene.add(character.root);
+
+      const ball = buildBallAssembly(maxAnisotropy, contactShadowTex, configRef.current.ballType);
+      scene.add(ball.group);
+
+      // Click-to-walk target ring marker on court
+      const markerGeo = new THREE.RingGeometry(0.24, 0.34, 32);
+      const markerMat = new THREE.MeshBasicMaterial({
+        color: 0xfacc15,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+      });
+      const targetMarker = new THREE.Mesh(markerGeo, markerMat);
+      targetMarker.rotation.x = -Math.PI / 2;
+      targetMarker.position.y = 0.012;
+      scene.add(targetMarker);
+
+      // Pre-warm shaders when hardware WebGL
+      if (!isSoftwareGl) {
+        renderer.compile(scene, camera);
+      }
+
+      // Locomotion & Game State
+      const charPos = character.root.position;
+      let charYaw = 0; // 0 faces +Z
+      let charSpeed = 0;
+      let clickTarget: THREE.Vector3 | null = null;
+      let markerFade = 0;
+      let patrolAngle = 0;
+      let attackSide: 1 | -1 = 1; // +1 attacks South goal (+Z), -1 attacks North goal (-Z)
+      let dribbleTouchCooldown = 0;
+      let goalCooldown = 0;
+      let kickRequest = false;
+      let goals = 0;
+      let kicks = 0;
+      let lastGoalSide: 'north' | 'south' | null = null;
+      let lastReportedMoving = true;
+
+      // Camera transition state
+      let userDragging = false;
+      let presetTransitionActive = false;
+      let activePreset: CameraPreset = configRef.current.cameraPreset;
+
+      controls.addEventListener('start', () => {
+        userDragging = true;
+        presetTransitionActive = false;
+      });
+      controls.addEventListener('end', () => {
+        userDragging = false;
+        // Preserve user's chosen relative follow offset when in follow mode
+        _followOffset.copy(camera.position).sub(controls.target);
+      });
+
+      const animState: CharacterAnimationState = {
+        walkPhase: 0,
+        speedNormalized: 0,
+        kickTimer: 0,
+        celebrateTimer: 0,
+        idleTime: 0,
+        headYawTarget: 0,
+        headPitchTarget: 0.08,
+        onFootstep: () => {
+          soundFX.playFootstep();
+        },
+      };
+
+      // Keyboard input
+      const keys: Record<string, boolean> = {};
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+        keys[e.code] = true;
+        if (['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code)) {
+          soundFX.unlock();
+          clickTarget = null;
+          if (configRef.current.walkMode !== 'manual') {
+            callbacksRef.current.onModeAutoSwitch('manual');
+          }
+        }
+        if (e.code === 'Space') {
+          e.preventDefault();
+          soundFX.unlock();
+          kickRequest = true;
+        }
+      };
+      const onKeyUp = (e: KeyboardEvent) => {
+        keys[e.code] = false;
+      };
+      window.addEventListener('keydown', onKeyDown);
+      window.addEventListener('keyup', onKeyUp);
+
+      // Pointer click-to-walk on court (distinguish drag vs tap)
+      let pointerDownPos = { x: 0, y: 0 };
+      const raycaster = new THREE.Raycaster();
+      const onPointerDown = (e: PointerEvent) => {
+        pointerDownPos = { x: e.clientX, y: e.clientY };
+      };
+      const onPointerUp = (e: PointerEvent) => {
+        const dist = Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y);
+        if (dist > 6) return; // Was an orbit drag
+        soundFX.unlock();
+
+        const rect = renderer.domElement.getBoundingClientRect();
+        _pointerNdc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+        _pointerNdc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+        raycaster.setFromCamera(_pointerNdc, camera);
+        if (raycaster.ray.intersectPlane(_rayPlane, _rayHit)) {
+          const halfW = COURT_WIDTH / 2 - 0.5;
+          const halfL = COURT_LENGTH / 2 - 0.5;
+          if (Math.abs(_rayHit.x) <= halfW + 0.6 && Math.abs(_rayHit.z) <= halfL + 0.6) {
+            const clampedX = THREE.MathUtils.clamp(_rayHit.x, -halfW, halfW);
+            const clampedZ = THREE.MathUtils.clamp(_rayHit.z, -halfL, halfL);
+            if (!clickTarget) clickTarget = new THREE.Vector3();
+            clickTarget.set(clampedX, 0, clampedZ);
+            targetMarker.position.set(clampedX, 0.012, clampedZ);
+            markerFade = 1;
+            if (configRef.current.walkMode !== 'manual') {
+              callbacksRef.current.onModeAutoSwitch('manual');
+            }
+          }
+        }
+      };
+      renderer.domElement.addEventListener('pointerdown', onPointerDown);
+      renderer.domElement.addEventListener('pointerup', onPointerUp);
+
+      const performKick = (power = 8.4, loft = 3.1) => {
+        if (animState.kickTimer > 0) return;
+        animState.kickTimer = 0.34;
+        const distToBall = Math.hypot(ball.position.x - charPos.x, ball.position.z - charPos.z);
+        if (distToBall < 1.35) {
+          _toBall.set(ball.position.x - charPos.x, 0, ball.position.z - charPos.z);
+          if (_toBall.lengthSq() < 0.001) {
+            _toBall.set(Math.sin(charYaw), 0, Math.cos(charYaw));
+          } else {
+            _toBall.normalize();
+          }
+          ball.velocity.x = _toBall.x * power + (Math.random() - 0.5) * 0.6;
+          ball.velocity.z = _toBall.z * power + (Math.random() - 0.5) * 0.6;
+          ball.velocity.y = loft;
+          kicks += 1;
+          soundFX.playBallKick(power / 7.5);
+          callbacksRef.current.onTelemetryChange({
+            goals,
+            kicks,
+            isMoving: charSpeed > 0.15,
+            lastGoalSide,
+          });
+        }
+      };
+
+      const resetAll = () => {
+        charPos.set(0, 0, -1.6);
+        charYaw = 0;
+        charSpeed = 0;
+        clickTarget = null;
+        ball.position.set(0, BALL_RADIUS, 0.6);
+        ball.velocity.set(0, 0, 0);
+        animState.celebrateTimer = 0;
+        animState.kickTimer = 0;
+        attackSide = 1;
+      };
+
+      actionsRef.current = {
+        kick: () => {
+          const dist = Math.hypot(ball.position.x - charPos.x, ball.position.z - charPos.z);
+          if (dist < 1.35) {
+            performKick(9.2, 3.6);
+          } else {
+            // Walk directly to ball and kick it
+            kickRequest = true;
+          }
+        },
+        reset: resetAll,
+        applyCourtStyle: (s) => courtEnv.setCourtStyle(s),
+        applyCharFinish: (f) => character.setFinish(f),
+        applyBallType: (b) => ball.setBallType(b),
+        triggerPreset: (p) => {
+          activePreset = p;
+          presetTransitionActive = true;
+          if (p === 'follow') {
+            _followOffset.set(5.6, 4.1, 6.8);
+          }
+        },
+      };
+
+      // Resize handling
+      const onResize = () => {
+        if (!container) return;
+        const w = container.clientWidth || window.innerWidth;
+        const h = container.clientHeight || window.innerHeight;
+        camera.aspect = w / h;
+        camera.updateProjectionMatrix();
+        renderer.setSize(w, h);
+        renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+      };
+      window.addEventListener('resize', onResize);
+
+      // Clock & Loop (supports Software WebGL afterDraw pacing)
+      const clock = new THREE.Clock();
+      let frameId = 0;
+      let disposed = false;
+
+      function afterDraw(cb: () => void) {
+        const gl = renderer.getContext() as WebGL2RenderingContext;
+        const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+        gl.flush();
+        const poll = () => {
+          if (disposed) {
+            if (sync) gl.deleteSync(sync);
+            return;
+          }
+          const state = sync ? gl.getSyncParameter(sync, gl.SYNC_STATUS) : gl.SIGNALED;
+          if (state === gl.UNSIGNALED) {
+            frameId = window.setTimeout(poll, 5);
+          } else {
+            if (sync) gl.deleteSync(sync);
+            frameId = window.setTimeout(cb, 80);
+          }
+        };
+        frameId = window.setTimeout(poll, 5);
+      }
+
+      const tick = () => {
+        if (disposed) return;
+
+        const rawDt = clock.getDelta();
+        const dt = Math.min(rawDt, 0.08);
+        const cfg = configRef.current;
+        const simDt = dt * cfg.speedMultiplier;
+
+        animState.idleTime += dt;
+        if (animState.kickTimer > 0) animState.kickTimer = Math.max(0, animState.kickTimer - dt);
+        if (animState.celebrateTimer > 0) animState.celebrateTimer = Math.max(0, animState.celebrateTimer - dt);
+        if (dribbleTouchCooldown > 0) dribbleTouchCooldown = Math.max(0, dribbleTouchCooldown - simDt);
+        if (goalCooldown > 0) goalCooldown = Math.max(0, goalCooldown - dt);
+
+        // Determine movement target direction
+        let moveDirX = 0;
+        let moveDirZ = 0;
+        let wantSpeed = 0;
+
+        if (animState.celebrateTimer > 0.4) {
+          // Pause briefly to celebrate goal!
+          wantSpeed = 0;
+        } else if (cfg.walkMode === 'manual') {
+          const forward = (keys['KeyW'] || keys['ArrowUp'] ? -1 : 0) + (keys['KeyS'] || keys['ArrowDown'] ? 1 : 0);
+          const strafe = (keys['KeyD'] || keys['ArrowRight'] ? 1 : 0) + (keys['KeyA'] || keys['ArrowLeft'] ? -1 : 0);
+
+          if (forward !== 0 || strafe !== 0) {
+            // Camera-relative movement on XZ plane
+            const camForwardX = -Math.sin(controls.getAzimuthalAngle());
+            const camForwardZ = -Math.cos(controls.getAzimuthalAngle());
+            const camRightX = Math.cos(controls.getAzimuthalAngle());
+            const camRightZ = -Math.sin(controls.getAzimuthalAngle());
+
+            moveDirX = camForwardX * -forward + camRightX * strafe;
+            moveDirZ = camForwardZ * -forward + camRightZ * strafe;
+            const len = Math.hypot(moveDirX, moveDirZ);
+            if (len > 0.001) {
+              moveDirX /= len;
+              moveDirZ /= len;
+              wantSpeed = 3.1;
+            }
+          } else if (kickRequest) {
+            // Walk toward ball to kick
+            _toBall.set(ball.position.x - charPos.x, 0, ball.position.z - charPos.z);
+            const dist = _toBall.length();
+            if (dist < 0.85) {
+              performKick(9.2, 3.6);
+              kickRequest = false;
+            } else {
+              _toBall.normalize();
+              moveDirX = _toBall.x;
+              moveDirZ = _toBall.z;
+              wantSpeed = 3.2;
+            }
+          } else if (clickTarget) {
+            const dx = clickTarget.x - charPos.x;
+            const dz = clickTarget.z - charPos.z;
+            const dist = Math.hypot(dx, dz);
+            if (dist > 0.25) {
+              moveDirX = dx / dist;
+              moveDirZ = dz / dist;
+              wantSpeed = THREE.MathUtils.clamp(dist * 2.2, 1.4, 3.0);
+            } else {
+              clickTarget = null;
+              wantSpeed = 0;
+            }
+          }
+        } else if (cfg.walkMode === 'patrol') {
+          patrolAngle += simDt * 0.42;
+          // Smooth figure-8 around the court
+          const targetX = Math.sin(patrolAngle) * 4.2;
+          const targetZ = Math.sin(patrolAngle * 2) * 5.8;
+          const dx = targetX - charPos.x;
+          const dz = targetZ - charPos.z;
+          const dist = Math.hypot(dx, dz);
+          if (dist > 0.1) {
+            moveDirX = dx / dist;
+            moveDirZ = dz / dist;
+            wantSpeed = 2.55;
+          }
+        } else {
+          // 'auto-dribble': Smartly approach behind the ball relative to target goal and dribble/shoot!
+          const targetGoalZ = attackSide * (COURT_LENGTH * 0.44);
+          _targetDir.set(0 - ball.position.x, 0, targetGoalZ - ball.position.z);
+          const distBallToGoal = _targetDir.length();
+          if (distBallToGoal > 0.01) _targetDir.divideScalar(distBallToGoal);
+
+          // Desired approach point 0.46m behind the ball
+          _desiredPos.set(
+            ball.position.x - _targetDir.x * 0.46,
+            0,
+            ball.position.z - _targetDir.z * 0.46,
+          );
+
+          const dx = _desiredPos.x - charPos.x;
+          const dz = _desiredPos.z - charPos.z;
+          const distToApproach = Math.hypot(dx, dz);
+
+          const distToBall = Math.hypot(ball.position.x - charPos.x, ball.position.z - charPos.z);
+
+          if (distToApproach > 0.12) {
+            moveDirX = dx / distToApproach;
+            moveDirZ = dz / distToApproach;
+            wantSpeed = distToBall > 2.5 ? 3.25 : 2.65;
+          } else {
+            moveDirX = _targetDir.x;
+            moveDirZ = _targetDir.z;
+            wantSpeed = 2.65;
+          }
+
+          // Shoot at goal when lined up in shooting zone!
+          if (distToBall < 0.88 && distBallToGoal < 7.8 && animState.kickTimer <= 0 && dribbleTouchCooldown <= 0) {
+            // Aim slightly toward goal corners
+            const aimX = (Math.sin(animState.idleTime * 1.7) * 0.85) - ball.position.x;
+            const aimZ = targetGoalZ - ball.position.z;
+            const aimLen = Math.hypot(aimX, aimZ) || 1;
+            ball.velocity.x = (aimX / aimLen) * 8.6;
+            ball.velocity.z = (aimZ / aimLen) * 8.6;
+            ball.velocity.y = 2.4;
+            animState.kickTimer = 0.34;
+            dribbleTouchCooldown = 0.7;
+            kicks += 1;
+            soundFX.playBallKick(1.1);
+            callbacksRef.current.onTelemetryChange({
+              goals,
+              kicks,
+              isMoving: true,
+              lastGoalSide,
+            });
+          }
+        }
+
+        // Manual kick button/spacebar trigger
+        if (kickRequest && cfg.walkMode !== 'manual') {
+          performKick(9.0, 3.4);
+          kickRequest = false;
+        }
+
+        // Smoothly accelerate/decelerate character speed & heading
+        const targetSpeed = wantSpeed * cfg.speedMultiplier;
+        charSpeed = THREE.MathUtils.damp(charSpeed, targetSpeed, 10, dt);
+
+        if (wantSpeed > 0.05) {
+          const desiredYaw = Math.atan2(moveDirX, moveDirZ);
+          let deltaYaw = desiredYaw - charYaw;
+          while (deltaYaw > Math.PI) deltaYaw -= Math.PI * 2;
+          while (deltaYaw < -Math.PI) deltaYaw += Math.PI * 2;
+          charYaw += deltaYaw * Math.min(1, dt * 10);
+        }
+
+        // Advance character position on court and clamp inside boundaries
+        charPos.x += Math.sin(charYaw) * charSpeed * dt;
+        charPos.z += Math.cos(charYaw) * charSpeed * dt;
+        const limitX = COURT_WIDTH / 2 - 0.15;
+        const limitZ = COURT_LENGTH / 2 - 0.25;
+        charPos.x = THREE.MathUtils.clamp(charPos.x, -limitX, limitX);
+        charPos.z = THREE.MathUtils.clamp(charPos.z, -limitZ, limitZ);
+        character.root.rotation.y = charYaw;
+
+        // Character-to-Ball dribble collision!
+        const dxB = ball.position.x - charPos.x;
+        const dzB = ball.position.z - charPos.z;
+        const distB = Math.hypot(dxB, dzB);
+        const touchDist = 0.44 + BALL_RADIUS;
+
+        if (distB < touchDist && ball.position.y < 1.1 && dribbleTouchCooldown <= 0) {
+          const nx = distB > 0.001 ? dxB / distB : Math.sin(charYaw);
+          const nz = distB > 0.001 ? dzB / distB : Math.cos(charYaw);
+          // Push ball out of feet
+          ball.position.x = charPos.x + nx * (touchDist + 0.02);
+          ball.position.z = charPos.z + nz * (touchDist + 0.02);
+
+          // Impart lively dribble tap
+          const tapSpeed = Math.max(2.1, charSpeed * 1.38);
+          ball.velocity.x = nx * tapSpeed;
+          ball.velocity.z = nz * tapSpeed;
+          if (ball.position.y <= BALL_RADIUS + 0.05) {
+            ball.velocity.y = 0.85;
+          }
+          dribbleTouchCooldown = 0.16;
+          soundFX.playBallKick(0.45);
+        }
+
+        // Update ball physics
+        updateBallPhysics(ball, simDt, {
+          onBounce: (vy) => soundFX.playBounce(vy),
+          onGoal: (side) => {
+            if (goalCooldown > 0) return;
+            goalCooldown = 2.6;
+            goals += 1;
+            lastGoalSide = side;
+            animState.celebrateTimer = 1.9;
+            attackSide = side === 'south' ? -1 : 1;
+            soundFX.playGoalChime();
+            callbacksRef.current.onTelemetryChange({
+              goals,
+              kicks,
+              isMoving: charSpeed > 0.15,
+              lastGoalSide,
+            });
+            // Reset ball softly to center circle after brief pause
+            window.setTimeout(() => {
+              if (!disposed) {
+                ball.position.set((Math.random() - 0.5) * 1.2, BALL_RADIUS + 0.6, 0);
+                ball.velocity.set(0, 0, 0);
+              }
+            }, 1350);
+          },
+        });
+
+        // Head gazes gently toward the ball
+        const angleToBall = Math.atan2(ball.position.x - charPos.x, ball.position.z - charPos.z);
+        let relHeadYaw = angleToBall - charYaw;
+        while (relHeadYaw > Math.PI) relHeadYaw -= Math.PI * 2;
+        while (relHeadYaw < -Math.PI) relHeadYaw += Math.PI * 2;
+        animState.headYawTarget = relHeadYaw * 0.65;
+        animState.headPitchTarget = distB < 3 ? 0.16 : 0.06;
+
+        animState.speedNormalized = THREE.MathUtils.clamp(charSpeed / 2.6, 0, 1.35);
+        updateCharacterKinematics(character, animState, dt);
+
+        // Fade click-target ring
+        if (markerFade > 0) {
+          markerFade = Math.max(0, markerFade - dt * 0.9);
+          markerMat.opacity = markerFade * 0.75;
+          const pulseScale = 1 + (1 - markerFade) * 0.45;
+          targetMarker.scale.setScalar(pulseScale);
+        } else {
+          markerMat.opacity = 0;
+        }
+
+        // Report movement state change
+        const isMovingNow = charSpeed > 0.15;
+        if (isMovingNow !== lastReportedMoving) {
+          lastReportedMoving = isMovingNow;
+          callbacksRef.current.onTelemetryChange({
+            goals,
+            kicks,
+            isMoving: isMovingNow,
+            lastGoalSide,
+          });
+        }
+
+        // Smooth camera choreography
+        if (activePreset === 'follow') {
+          // Track midpoint heavily weighted to character
+          _camGoalTarget.set(
+            charPos.x * 0.78 + ball.position.x * 0.22,
+            0.95,
+            charPos.z * 0.78 + ball.position.z * 0.22,
+          );
+          controls.target.x = THREE.MathUtils.damp(controls.target.x, _camGoalTarget.x, 5.5, dt);
+          controls.target.y = THREE.MathUtils.damp(controls.target.y, _camGoalTarget.y, 5.5, dt);
+          controls.target.z = THREE.MathUtils.damp(controls.target.z, _camGoalTarget.z, 5.5, dt);
+
+          if (!userDragging) {
+            _camGoalPos.copy(controls.target).add(_followOffset);
+            camera.position.x = THREE.MathUtils.damp(camera.position.x, _camGoalPos.x, 4.2, dt);
+            camera.position.y = THREE.MathUtils.damp(camera.position.y, _camGoalPos.y, 4.2, dt);
+            camera.position.z = THREE.MathUtils.damp(camera.position.z, _camGoalPos.z, 4.2, dt);
+          }
+        } else if (activePreset === 'overview' && presetTransitionActive) {
+          _camGoalTarget.set(0, 0.4, 0);
+          _camGoalPos.set(12.5, 11.5, 14.5);
+          controls.target.lerp(_camGoalTarget, 1 - Math.exp(-5 * dt));
+          camera.position.lerp(_camGoalPos, 1 - Math.exp(-5 * dt));
+          if (camera.position.distanceTo(_camGoalPos) < 0.08) {
+            presetTransitionActive = false;
+          }
+        } else if (activePreset === 'closeup') {
+          _camGoalTarget.set(charPos.x, 0.92, charPos.z);
+          controls.target.x = THREE.MathUtils.damp(controls.target.x, _camGoalTarget.x, 8, dt);
+          controls.target.y = THREE.MathUtils.damp(controls.target.y, _camGoalTarget.y, 8, dt);
+          controls.target.z = THREE.MathUtils.damp(controls.target.z, _camGoalTarget.z, 8, dt);
+
+          if (!userDragging && presetTransitionActive) {
+            const frontX = charPos.x + Math.sin(charYaw + 0.42) * 3.1;
+            const frontZ = charPos.z + Math.cos(charYaw + 0.42) * 3.1;
+            _camGoalPos.set(frontX, 1.55, frontZ);
+            camera.position.x = THREE.MathUtils.damp(camera.position.x, _camGoalPos.x, 6, dt);
+            camera.position.y = THREE.MathUtils.damp(camera.position.y, _camGoalPos.y, 6, dt);
+            camera.position.z = THREE.MathUtils.damp(camera.position.z, _camGoalPos.z, 6, dt);
+            if (camera.position.distanceTo(_camGoalPos) < 0.12) {
+              presetTransitionActive = false;
+            }
+          }
+        }
+
+        controls.update();
+        renderer.render(scene, camera);
+
+        if (isSoftwareGl) {
+          afterDraw(tick);
+        } else {
+          frameId = requestAnimationFrame(tick);
+        }
+      };
+
+      tick();
+
+      return () => {
+        disposed = true;
+        cancelAnimationFrame(frameId);
+        clearTimeout(frameId);
+        window.removeEventListener('resize', onResize);
+        window.removeEventListener('keydown', onKeyDown);
+        window.removeEventListener('keyup', onKeyUp);
+        renderer.domElement.removeEventListener('pointerdown', onPointerDown);
+        renderer.domElement.removeEventListener('pointerup', onPointerUp);
+        renderer.domElement.removeEventListener('webglcontextlost', handleContextLost);
+        renderer.domElement.removeEventListener('webglcontextrestored', handleContextRestored);
+
+        controls.dispose();
+        character.dispose();
+        ball.dispose();
+        courtEnv.dispose();
+        contactShadowTex.dispose();
+        markerGeo.dispose();
+        markerMat.dispose();
+        envRT.dispose();
+        renderer.dispose();
+        if (renderer.domElement.parentElement === container) {
+          container.removeChild(renderer.domElement);
+        }
+      };
+    }, []);
+
+    return (
+      <div className="relative w-full h-full overflow-hidden">
+        <div ref={mountRef} className="w-full h-full cursor-grab active:cursor-grabbing" />
+        {contextLost && (
+          <div className="absolute inset-0 flex items-center justify-center bg-slate-900/90 text-slate-100 p-6 text-center">
+            <div>
+              <p className="font-display text-lg font-semibold">Contexto 3D interrompido</p>
+              <p className="text-sm text-slate-300 mt-1">
+                Recarregue a página caso a visualização WebGL não seja restaurada automaticamente.
+              </p>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  },
+);
